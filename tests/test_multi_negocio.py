@@ -255,3 +255,23 @@ def test_import_old_sqlite(app_module, tmp_path, monkeypatch):
     assert sale["total"] == 5.58 and sale["user"] == "ana" and sale["items"][0]["product_name"] == "Mallorca"
     assert owner.get(f"/recibo/{sale['id']}").status_code == 200
     assert login(app_module, "caja", "1234").get("/api/config").get_json()["role"] == "cajero"
+
+
+# ------------------------------------------------------------------- Versión
+def test_version_is_visible(app_module, client):
+    version = app_module.VERSION
+    assert version.count(".") == 2
+    assert app_module.app.test_client().get("/healthz").get_json()["version"] == version
+    assert client.get("/api/config").get_json()["version"] == version
+    assert f"Kaja v{version}" in client.get("/").get_data(as_text=True)
+    assert f"Kaja v{version}" in app_module.app.test_client().get("/login").get_data(as_text=True)
+
+
+def test_changelog_matches_version(app_module):
+    sys.path.insert(0, str(app_module.os.path.dirname(app_module.__file__)))
+    versiones = importlib.import_module("scripts.versiones")
+    sections = versiones.parse(open(app_module.os.path.join(app_module.os.path.dirname(app_module.__file__), "CHANGELOG.md"), encoding="utf-8").read())
+    assert sections[0]["version"] == app_module.VERSION
+    versions = [versiones.as_tuple(s["version"]) for s in sections]
+    assert versions == sorted(versions, reverse=True)  # de la más nueva a la más vieja
+    assert all(s["commit"] for s in sections[1:])  # las ya mergeadas dicen su commit

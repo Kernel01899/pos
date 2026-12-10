@@ -1,0 +1,57 @@
+name: version
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  # En cada PR: la versión debe subir y tener su sección en CHANGELOG.md.
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/versiones.py check origin/${{ github.base_ref }}
+
+  # Al mergear: crea el tag y el release de cada versión del CHANGELOG que aún no lo tenga.
+  release:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tags y releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(cat VERSION)
+          python3 scripts/versiones.py releases > /tmp/releases.json
+          python3 - <<'PY' > /tmp/plan.tsv
+          import json
+          for r in json.load(open("/tmp/releases.json")):
+              print(r["version"], r["commit"] or "")
+          PY
+          while read -r version commit; do
+            tag="v$version"
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then continue; fi
+            if [ -z "$commit" ]; then
+              if [ "$version" != "$current" ]; then echo "Sin commit para $version, se omite"; continue; fi
+              commit="$GITHUB_SHA"
+            fi
+            commit=$(git rev-parse "$commit")
+            python3 - "$version" <<'PY' > /tmp/notes.md
+          import json, sys
+          r = next(r for r in json.load(open("/tmp/releases.json")) if r["version"] == sys.argv[1])
+          print(r["notas"])
+          PY
+            latest=false
+            [ "$version" = "$current" ] && latest=true
+            gh release create "$tag" --target "$commit" --title "Kaja $version" --notes-file /tmp/notes.md --latest=$latest
+            echo "Creado $tag en $commit"
+          done < /tmp/plan.tsv

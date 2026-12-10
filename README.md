@@ -187,6 +187,14 @@ Cada dueño también puede bajar sus datos desde Reportes → "Descargar backup"
 | `POS_BIND` | `0.0.0.0` | Interfaz donde Docker publica el puerto |
 | `BACKUP_KEEP`, `BACKUP_INTERVAL_HOURS` | `30`, `24` | Backups automáticos |
 
+## Versiones
+
+La versión actual está en `VERSION` y se ve en el pie de la app, en la
+Consola y en `/healthz`. Lo que cambió en cada una está en
+[`CHANGELOG.md`](CHANGELOG.md). Cada PR tiene que subir la versión y agregar
+su sección (el CI lo revisa); al mergear, GitHub crea el tag `vX.Y.Z` y el
+release. Para instalar una versión exacta: `git checkout v0.4.0`.
+
 ## Tests
 
 Las pruebas necesitan un PostgreSQL (cada prueba crea y borra su propia base
