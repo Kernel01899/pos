@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Negocito POS</title>
+<title>{{ business_name }}</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
 </head>
 <body>
@@ -14,7 +14,10 @@
       <button class="tab-btn" data-tab="inventario">Inventario</button>
       <button class="tab-btn" data-tab="reportes">Reportes</button>
     </nav>
+    <div id="current-user" class="current-user"></div>
   </header>
+
+  <div id="error-banner" class="error-banner" role="alert" hidden></div>
 
   <main>
     <!-- ================= VENDER ================= -->
@@ -30,7 +33,7 @@
           <div id="cart-items" class="cart-items"></div>
           <div class="cart-totals">
             <div class="row"><span>Subtotal</span><span id="cart-subtotal">$0.00</span></div>
-            <div class="row"><span>IVU (11.5%)</span><span id="cart-ivu">$0.00</span></div>
+            <div class="row"><span>IVU</span><span id="cart-ivu">$0.00</span></div>
             <div class="row total"><span>Total</span><span id="cart-total">$0.00</span></div>
           </div>
 
@@ -56,9 +59,10 @@
           <input type="text" id="p-category" placeholder="Categoría" value="General" />
           <input type="number" id="p-price" placeholder="Precio" step="0.01" min="0" required />
           <input type="number" id="p-stock" placeholder="Cantidad" min="0" required />
-          <input type="number" id="p-threshold" placeholder="Alerta stock bajo" min="0" value="5" />
+          <input type="number" id="p-threshold" placeholder="Alerta stock bajo" min="0" value="5" title="Alerta de stock bajo" />
+          <input type="number" id="p-ivu" placeholder="IVU %" step="0.1" min="0" max="100" value="11.5" title="IVU % (0 si está exento)" />
           <button type="submit" class="btn btn-primary">Guardar</button>
-          <button type="button" id="product-cancel" class="btn btn-ghost" style="display:none">Cancelar</button>
+          <button type="button" id="product-cancel" class="btn btn-ghost" hidden>Cancelar</button>
         </form>
       </div>
 
@@ -66,7 +70,7 @@
         <h2>Inventario actual</h2>
         <table class="table" id="inventory-table">
           <thead>
-            <tr><th>Producto</th><th>Categoría</th><th>Precio</th><th>Stock</th><th></th></tr>
+            <tr><th>Producto</th><th>Categoría</th><th>Precio</th><th>IVU</th><th>Stock</th><th></th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -90,6 +94,7 @@
           <div class="stat"><span id="stat-ivu">$0.00</span><label>IVU cobrado</label></div>
           <div class="stat"><span id="stat-total">$0.00</span><label>Total</label></div>
         </div>
+        <p id="stat-voided" class="muted"></p>
         <div class="grid-2">
           <div>
             <h3>Por método de pago</h3>
@@ -106,8 +111,31 @@
         <h2>⚠️ Inventario bajo</h2>
         <ul id="low-stock-list" class="simple-list"></ul>
       </div>
+
+      <div class="card">
+        <div class="report-header">
+          <h2>Ventas recientes</h2>
+          <div class="report-actions">
+            <a id="export-csv" class="btn btn-ghost btn-small" href="/api/reports/sales.csv?period=today">Exportar CSV</a>
+            <a class="btn btn-ghost btn-small" href="/api/backup">Descargar backup</a>
+          </div>
+        </div>
+        <table class="table" id="sales-table">
+          <thead>
+            <tr><th>#</th><th>Fecha</th><th>Usuario</th><th>Pago</th><th>Total</th><th></th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Actividad</h2>
+        <ul id="audit-list" class="simple-list audit-list"></ul>
+      </div>
     </section>
   </main>
+
+  <footer class="legal">ATH Móvil es una marca de Evertec. Esta app no está afiliada a Evertec; el cobro con ATH Móvil es una simulación.</footer>
 
   <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>

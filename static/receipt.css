@@ -1,0 +1,22 @@
+body { margin: 0; background: #f4f6f8; font-family: "Courier New", monospace; color: #111; }
+.receipt-paper { width: 80mm; max-width: 100%; margin: 16px auto; background: white; padding: 12px; box-sizing: border-box; font-size: 12px; }
+header { text-align: center; margin-bottom: 8px; }
+header h1 { font-size: 16px; margin: 0 0 4px; }
+.meta { border-top: 1px dashed #999; border-bottom: 1px dashed #999; padding: 6px 0; margin-bottom: 6px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 2px 0; vertical-align: top; }
+th { border-bottom: 1px solid #999; }
+.num { text-align: right; }
+.totals { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin: 8px 0; border-top: 1px dashed #999; padding-top: 6px; }
+.totals dt, .totals dd { margin: 0; }
+.totals dd { text-align: right; }
+.totals .grand { font-weight: bold; font-size: 14px; }
+.void-stamp { border: 2px solid #d93025; color: #d93025; font-weight: bold; text-align: center; padding: 4px; margin: 6px 0; }
+footer { text-align: center; margin-top: 8px; }
+.actions { text-align: center; margin-bottom: 16px; }
+.actions button { font-size: 14px; padding: 8px 16px; cursor: pointer; }
+@media print {
+  body { background: white; }
+  .receipt-paper { margin: 0; }
+  .actions { display: none; }
+}
