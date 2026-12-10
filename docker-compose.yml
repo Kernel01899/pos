@@ -1,5 +1,5 @@
 services:
-  negocito-pos:
+  kaja:
     build: .
     ports:
       # Detrás de Caddy/Nginx en el mismo servidor, usa POS_BIND=127.0.0.1
@@ -28,7 +28,8 @@ services:
       disable: true
     restart: unless-stopped
     depends_on:
-      - negocito-pos
+      - kaja
 
 volumes:
+  # Nombre histórico: NO lo cambies, ahí están los datos de antes de llamarse Kaja.
   negocito_data:

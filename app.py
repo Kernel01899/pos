@@ -1,13 +1,15 @@
 """
-Negocito POS — Prototipo funcional
+Kaja — punto de venta
 Punto de venta ligero para micronegocios en Puerto Rico: inventario,
 ventas con cálculo automático de IVU, reportes, y un flujo simulado de
 cobro vía "ATH Móvil" (mock — en producción se conectaría a la API real
 de ATH Business en vez de competir con ella).
 """
 import csv
+import functools
 import hmac
 import io
+import json
 import logging
 import os
 import sqlite3
@@ -21,12 +23,16 @@ from zoneinfo import ZoneInfo
 from flask import Flask, Response, abort, g, jsonify, render_template, request, send_file
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import ath
+
 APP_DIR = Path(__file__).parent
 # DB_DIR permite montar un volumen de Docker (o cualquier disco persistente)
 # separado del código, para que los datos sobrevivan a un rebuild/redeploy.
 DB_DIR = Path(os.environ.get("DB_DIR", APP_DIR))
 DB_DIR.mkdir(parents=True, exist_ok=True)
-DB_PATH = DB_DIR / "negocito.db"
+DB_PATH = DB_DIR / "kaja.db"
+# Bases de datos creadas antes del cambio de nombre a Kaja.
+LEGACY_DB_PATH = DB_DIR / "negocito.db"
 
 # Tasa de IVU por defecto: 11.5% (10.5% estatal + 1% municipal). Cada
 # producto puede tener su propia tasa (p. ej. 0 para artículos exentos).
@@ -49,21 +55,34 @@ MAX_QTY = 10_000
 MAX_ITEMS = 200
 
 # Datos del comerciante que salen en el recibo.
-BUSINESS_NAME = os.environ.get("BUSINESS_NAME", "Negocito POS")
+BUSINESS_NAME = os.environ.get("BUSINESS_NAME", "Kaja")
 BUSINESS_ADDRESS = os.environ.get("BUSINESS_ADDRESS", "")
 MERCHANT_ID = os.environ.get("MERCHANT_ID", "")  # Núm. de Registro de Comerciante
 
 
+# Roles: el dueño puede todo; el cajero solo vende y ve recibos.
+OWNER, CASHIER = "dueno", "cajero"
+_ROLE_ALIASES = {"dueno": OWNER, "dueño": OWNER, "owner": OWNER, "admin": OWNER, "cajero": CASHIER, "cashier": CASHIER}
+
+
 def _load_users():
-    """Usuarios desde POS_USER/POS_PASSWORD y/o POS_USERS="ana:clave1,luis:clave2"."""
+    """Usuarios: {nombre: (clave, rol)}.
+
+    POS_USERS="ana:clave1:dueno,luis:clave2:cajero" (sin rol = dueño), y/o
+    POS_USER/POS_PASSWORD (un solo usuario, dueño).
+    """
     users = {}
     if os.environ.get("POS_USER") and os.environ.get("POS_PASSWORD"):
-        users[os.environ["POS_USER"]] = os.environ["POS_PASSWORD"]
-    for pair in filter(None, (p.strip() for p in os.environ.get("POS_USERS", "").split(","))):
-        name, sep, password = pair.partition(":")
-        if not sep or not name or not password:
-            raise RuntimeError(f"POS_USERS mal formado cerca de {name!r}: usa usuario:clave,usuario2:clave2")
-        users[name] = password
+        users[os.environ["POS_USER"]] = (os.environ["POS_PASSWORD"], OWNER)
+    for entry in filter(None, (p.strip() for p in os.environ.get("POS_USERS", "").split(","))):
+        parts = entry.split(":")
+        name = parts[0]
+        if len(parts) not in (2, 3) or not name or not parts[1]:
+            raise RuntimeError(f"POS_USERS mal formado cerca de {name!r}: usa usuario:clave:rol,usuario2:clave2:rol")
+        role = _ROLE_ALIASES.get(parts[2].strip().lower()) if len(parts) == 3 else OWNER
+        if role is None:
+            raise RuntimeError(f"Rol desconocido para {name!r}: usa dueno o cajero")
+        users[name] = (parts[1], role)
     return users
 
 
@@ -79,7 +98,7 @@ if os.environ.get("REQUIRE_AUTH") == "1" and not USERS:
 MAX_LOGIN_FAILURES = 10
 LOGIN_WINDOW = timedelta(minutes=15)
 
-log = logging.getLogger("negocito")
+log = logging.getLogger("kaja")
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
 if os.environ.get("TRUST_PROXY") == "1":
@@ -129,6 +148,21 @@ def current_user():
     return g.get("user") or "local"
 
 
+def current_role():
+    # Sin usuarios configurados (solo en tu máquina) se actúa como dueño.
+    return g.get("role") or OWNER
+
+
+def owner_only(view):
+    @functools.wraps(view)
+    def wrapper(*args, **kwargs):
+        if current_role() != OWNER:
+            return error("Solo el dueño puede hacer esto", 403)
+        return view(*args, **kwargs)
+
+    return wrapper
+
+
 def audit(db, action, details=""):
     db.execute(
         "INSERT INTO audit_log (created_at, user, action, details) VALUES (?, ?, ?, ?)",
@@ -168,7 +202,20 @@ def _columns(db, table):
     return {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
 
 
+def _migrate_legacy_db_name():
+    """Renombra negocito.db → kaja.db (y sus archivos -wal/-shm) una sola vez."""
+    if DB_PATH.exists() or not LEGACY_DB_PATH.exists():
+        return
+    for suffix in ("-wal", "-shm", ""):
+        src = LEGACY_DB_PATH.with_name(LEGACY_DB_PATH.name + suffix)
+        try:
+            src.rename(DB_PATH.with_name(DB_PATH.name + suffix))
+        except FileNotFoundError:
+            pass  # no existe, u otro worker ya lo movió
+
+
 def init_db():
+    _migrate_legacy_db_name()
     db = connect()
     # WAL permite que los 2 workers de gunicorn lean mientras otro escribe.
     db.execute("PRAGMA journal_mode = WAL")
@@ -216,6 +263,20 @@ def init_db():
             ip TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS ath_payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            user TEXT NOT NULL,
+            ecommerce_id TEXT,
+            auth_token TEXT,
+            cart TEXT NOT NULL,
+            total REAL NOT NULL,
+            status TEXT NOT NULL,
+            reference TEXT,
+            sale_id INTEGER REFERENCES sales(id),
+            message TEXT
+        );
         """
     )
 
@@ -236,11 +297,14 @@ def init_db():
         ("voided_at", "TEXT"),
         ("void_reason", "TEXT"),
         ("voided_by", "TEXT"),
+        ("client_id", "TEXT"),
+        ("offline", "INTEGER NOT NULL DEFAULT 0"),
     ]:
         if col not in sale_cols:
             db.execute(f"ALTER TABLE sales ADD COLUMN {col} {kind}")
     db.execute("CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_auth_failures_ip ON auth_failures(ip, created_at)")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_client_id ON sales(client_id) WHERE client_id IS NOT NULL")
     db.execute("CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON sale_items(sale_id)")
 
     # Seed de ejemplo si la tabla de productos está vacía. Va dentro de la
@@ -263,7 +327,7 @@ def init_db():
 
 # ---------------------------------------------------------- Autenticación
 def _check_password(username, password):
-    expected = USERS.get(username or "")
+    expected, _role = USERS.get(username or "", (None, None))
     # compare_digest también cuando el usuario no existe, para no delatarlo por tiempo.
     ok = hmac.compare_digest((password or "").encode(), (expected or "\0").encode())
     return ok and expected is not None
@@ -271,7 +335,7 @@ def _check_password(username, password):
 
 @app.before_request
 def require_auth():
-    if not USERS or request.endpoint in ("healthz", "static"):
+    if not USERS or request.endpoint in ("healthz", "static", "service_worker", "manifest"):
         return None
 
     db = get_db()
@@ -287,13 +351,14 @@ def require_auth():
     if auth and auth.type == "basic":
         if _check_password(auth.username, auth.password):
             g.user = auth.username
+            g.role = USERS[auth.username][1]
             if failures:
                 db.execute("DELETE FROM auth_failures WHERE ip = ?", (ip,))
             return None
         db.execute("INSERT INTO auth_failures (ip, created_at) VALUES (?, ?)", (ip, utc_now_iso()))
         db.execute("DELETE FROM auth_failures WHERE created_at < ?", (since,))
     return Response(
-        "Autenticación requerida", 401, {"WWW-Authenticate": 'Basic realm="Negocito POS", charset="UTF-8"'}
+        "Autenticación requerida", 401, {"WWW-Authenticate": 'Basic realm="Kaja", charset="UTF-8"'}
     )
 
 
@@ -322,6 +387,22 @@ def too_large(_e):
 @app.route("/")
 def index():
     return render_template("index.html", business_name=BUSINESS_NAME)
+
+
+@app.route("/sw.js")
+def service_worker():
+    # El service worker debe servirse desde la raíz para controlar toda la app.
+    resp = app.send_static_file("sw.js")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["Service-Worker-Allowed"] = "/"
+    return resp
+
+
+@app.route("/manifest.webmanifest")
+def manifest():
+    resp = app.send_static_file("manifest.webmanifest")
+    resp.mimetype = "application/manifest+json"
+    return resp
 
 
 @app.route("/healthz")
@@ -394,6 +475,8 @@ def config():
             "payment_methods": sorted(PAYMENT_METHODS),
             "business_name": BUSINESS_NAME,
             "user": current_user(),
+            "role": current_role(),
+            "ath_enabled": ath.enabled(),
         }
     )
 
@@ -406,6 +489,7 @@ def list_products():
 
 
 @app.route("/api/products", methods=["POST"])
+@owner_only
 def create_product():
     values, err = validate_product(request.get_json(silent=True))
     if err:
@@ -422,6 +506,7 @@ def create_product():
 
 
 @app.route("/api/products/<int:product_id>", methods=["PUT"])
+@owner_only
 def update_product(product_id):
     db = get_db()
     row = get_product(db, product_id)
@@ -443,6 +528,7 @@ def update_product(product_id):
 
 
 @app.route("/api/products/<int:product_id>", methods=["DELETE"])
+@owner_only
 def delete_product(product_id):
     # Se archiva en vez de borrar, para conservar el historial de ventas.
     db = get_db()
@@ -454,135 +540,342 @@ def delete_product(product_id):
 
 
 # ------------------------------------------------------------------ Venta
-@app.route("/api/sales", methods=["POST"])
-def create_sale():
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return error("El cuerpo debe ser un objeto JSON")
-    items = data.get("items") or []
-    payment_method = data.get("payment_method", "efectivo")
-
-    if payment_method not in PAYMENT_METHODS:
-        return error("Método de pago inválido")
+def parse_cart(items):
+    """Valida las líneas del carrito y las agrupa por producto: {product_id: cantidad}."""
     if not isinstance(items, list) or not items:
-        return error("La venta necesita al menos un producto")
+        raise ValueError("La venta necesita al menos un producto")
     if len(items) > MAX_ITEMS:
-        return error(f"Máximo {MAX_ITEMS} líneas por venta")
-
-    # Agrupar por producto: si el mismo producto aparece en varias líneas,
-    # el stock se valida contra la cantidad total.
+        raise ValueError(f"Máximo {MAX_ITEMS} líneas por venta")
+    # Si el mismo producto aparece en varias líneas, el stock se valida
+    # contra la cantidad total.
     quantities = {}
     for it in items:
         if not isinstance(it, dict):
-            return error("Producto inválido")
+            raise ValueError("Producto inválido")
         try:
             pid = int(it.get("product_id"))
             qty = int(it.get("quantity"))
         except (TypeError, ValueError):
-            return error("Producto o cantidad inválida")
+            raise ValueError("Producto o cantidad inválida") from None
         if qty <= 0:
-            return error("Cantidad debe ser mayor a cero")
+            raise ValueError("Cantidad debe ser mayor a cero")
         quantities[pid] = quantities.get(pid, 0) + qty
         if quantities[pid] > MAX_QTY:
-            return error(f"Máximo {MAX_QTY:,} unidades por producto")
+            raise ValueError(f"Máximo {MAX_QTY:,} unidades por producto")
+    return quantities
 
-    db = get_db()
-    # BEGIN IMMEDIATE bloquea escrituras de otros workers hasta el COMMIT,
-    # así dos ventas simultáneas no pueden vender el mismo stock.
+
+def price_cart(db, quantities, allow_short_stock=False):
+    """Busca precios y calcula totales. Devuelve (items, totales_en_centavos, avisos)."""
+    resolved_items = []
+    subtotal_by_rate = {}
+    warnings = []
+    for pid, qty in quantities.items():
+        product = get_product(db, pid)
+        if product is None:
+            raise ValueError(f"Producto {pid} no existe")
+        if product["stock"] < qty:
+            msg = f'No hay suficiente inventario de "{product["name"]}" (disponible: {product["stock"]})'
+            if not allow_short_stock:
+                raise ValueError(msg)
+            warnings.append(msg)
+        unit_cents = to_cents(product["price"])
+        line_cents = unit_cents * qty
+        rate = product["ivu_rate"]
+        subtotal_by_rate[rate] = subtotal_by_rate.get(rate, 0) + line_cents
+        resolved_items.append(
+            {
+                "product_id": product["id"],
+                "product_name": product["name"],
+                "quantity": qty,
+                "unit_price": from_cents(unit_cents),
+                "line_total": from_cents(line_cents),
+            }
+        )
+    subtotal = sum(subtotal_by_rate.values())
+    split = split_ivu(subtotal_by_rate)
+    ivu = split["ivu_state"] + split["ivu_municipal"]
+    totals = {"subtotal": subtotal, "ivu": ivu, "total": subtotal + ivu, **split}
+    return resolved_items, totals, warnings
+
+
+def record_sale(db, quantities, payment_method, *, ath_reference=None, allow_short_stock=False,
+                created_at=None, client_id=None, offline=False, user=None):
+    """Guarda la venta y baja el stock. Debe llamarse dentro de BEGIN IMMEDIATE."""
+    items, totals, warnings = price_cart(db, quantities, allow_short_stock)
+    now = created_at or utc_now_iso()
+    user = user or current_user()
+    cur = db.execute(
+        "INSERT INTO sales (created_at, subtotal, ivu, total, payment_method, ath_reference, user, "
+        "taxable, exempt, ivu_state, ivu_municipal, client_id, offline) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            now,
+            *(from_cents(totals[k]) for k in ("subtotal", "ivu", "total")),
+            payment_method,
+            ath_reference,
+            user,
+            *(from_cents(totals[k]) for k in ("taxable", "exempt", "ivu_state", "ivu_municipal")),
+            client_id,
+            1 if offline else 0,
+        ),
+    )
+    sale_id = cur.lastrowid
+    for it in items:
+        db.execute(
+            "INSERT INTO sale_items (sale_id, product_id, product_name, quantity, unit_price, line_total) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (sale_id, it["product_id"], it["product_name"], it["quantity"], it["unit_price"], it["line_total"]),
+        )
+        db.execute("UPDATE products SET stock = stock - ? WHERE id = ?", (it["quantity"], it["product_id"]))
+    detail = f"#{sale_id} ${from_cents(totals['total']):.2f} {payment_method}"
+    if offline:
+        detail += " (sin conexión)"
+    if warnings:
+        detail += " — stock insuficiente: " + "; ".join(warnings)
+    db.execute(
+        "INSERT INTO audit_log (created_at, user, action, details) VALUES (?, ?, ?, ?)",
+        (utc_now_iso(), user, "venta", detail),
+    )
+    return {
+        "id": sale_id,
+        "created_at": now,
+        "items": items,
+        **{k: from_cents(v) for k, v in totals.items()},
+        "payment_method": payment_method,
+        "ath_reference": ath_reference,
+        "user": user,
+        "offline": offline,
+        "warnings": warnings,
+    }
+
+
+def in_transaction(db, fn):
+    """Ejecuta fn() dentro de BEGIN IMMEDIATE; ValueError → 400 con rollback."""
     db.execute("BEGIN IMMEDIATE")
     try:
-        resolved_items = []
-        subtotal_by_rate = {}
-        for pid, qty in quantities.items():
-            product = get_product(db, pid)
-            if product is None:
-                db.execute("ROLLBACK")
-                return error(f"Producto {pid} no existe")
-            if product["stock"] < qty:
-                db.execute("ROLLBACK")
-                return error(
-                    f'No hay suficiente inventario de "{product["name"]}" (disponible: {product["stock"]})'
-                )
-            unit_cents = to_cents(product["price"])
-            line_cents = unit_cents * qty
-            rate = product["ivu_rate"]
-            subtotal_by_rate[rate] = subtotal_by_rate.get(rate, 0) + line_cents
-            resolved_items.append(
-                {
-                    "product_id": product["id"],
-                    "product_name": product["name"],
-                    "quantity": qty,
-                    "unit_price": from_cents(unit_cents),
-                    "line_total": from_cents(line_cents),
-                }
-            )
-
-        subtotal_cents = sum(subtotal_by_rate.values())
-        split = split_ivu(subtotal_by_rate)
-        ivu_cents = split["ivu_state"] + split["ivu_municipal"]
-        total_cents = subtotal_cents + ivu_cents
-
-        # --- Simulación de cobro ATH Móvil ---
-        # En producción esto llamaría a la API real de ATH Business para generar
-        # el cobro (pATH) y confirmar el pago. Aquí generamos una referencia mock
-        # para demostrar el flujo sin credenciales reales.
-        ath_reference = None
-        if payment_method == "ath_movil":
-            ath_reference = f"ATH-SIM-{uuid.uuid4().hex[:8].upper()}"
-
-        now = utc_now_iso()
-        cur = db.execute(
-            "INSERT INTO sales (created_at, subtotal, ivu, total, payment_method, ath_reference, user, "
-            "taxable, exempt, ivu_state, ivu_municipal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                now,
-                from_cents(subtotal_cents),
-                from_cents(ivu_cents),
-                from_cents(total_cents),
-                payment_method,
-                ath_reference,
-                current_user(),
-                *(from_cents(split[k]) for k in ("taxable", "exempt", "ivu_state", "ivu_municipal")),
-            ),
-        )
-        sale_id = cur.lastrowid
-
-        for it in resolved_items:
-            db.execute(
-                "INSERT INTO sale_items (sale_id, product_id, product_name, quantity, unit_price, line_total) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (sale_id, it["product_id"], it["product_name"], it["quantity"], it["unit_price"], it["line_total"]),
-            )
-            db.execute(
-                "UPDATE products SET stock = stock - ? WHERE id = ?",
-                (it["quantity"], it["product_id"]),
-            )
-        audit(db, "venta", f"#{sale_id} ${from_cents(total_cents):.2f} {payment_method}")
+        result = fn()
         db.execute("COMMIT")
+        return result
     except Exception:
         if db.in_transaction:
             db.execute("ROLLBACK")
         raise
 
-    return jsonify(
-        {
-            "id": sale_id,
-            "created_at": now,
-            "items": resolved_items,
-            "subtotal": from_cents(subtotal_cents),
-            "ivu": from_cents(ivu_cents),
-            **{k: from_cents(v) for k, v in split.items()},
-            "total": from_cents(total_cents),
-            "payment_method": payment_method,
-            "ath_reference": ath_reference,
-            "user": current_user(),
-        }
-    ), 201
+
+@app.route("/api/sales", methods=["POST"])
+def create_sale():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error("El cuerpo debe ser un objeto JSON")
+    payment_method = data.get("payment_method", "efectivo")
+    if payment_method not in PAYMENT_METHODS:
+        return error("Método de pago inválido")
+    if payment_method == "ath_movil" and ath.enabled():
+        return error("Con ATH Móvil real, el cobro se inicia en /api/ath/payments")
+    try:
+        quantities = parse_cart(data.get("items"))
+    except ValueError as exc:
+        return error(str(exc))
+
+    # --- Simulación de cobro ATH Móvil (solo si no hay ATH_PUBLIC_TOKEN) ---
+    ath_reference = None
+    if payment_method == "ath_movil":
+        ath_reference = f"ATH-SIM-{uuid.uuid4().hex[:8].upper()}"
+
+    db = get_db()
+    try:
+        sale = in_transaction(db, lambda: record_sale(db, quantities, payment_method, ath_reference=ath_reference))
+    except ValueError as exc:
+        return error(str(exc))
+    return jsonify(sale), 201
+
+
+# ------------------------------------------------------- Ventas sin conexión
+MAX_OFFLINE_AGE = timedelta(days=7)
+
+
+@app.route("/api/sales/offline", methods=["POST"])
+def sync_offline_sale():
+    """Recibe una venta hecha sin conexión.
+
+    Es idempotente por client_id: si el navegador la reenvía, no se duplica.
+    Se acepta aunque falte stock (la mercancía ya se entregó) y queda anotado.
+    Solo efectivo: ATH Móvil y tarjeta necesitan conexión para cobrar.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error("El cuerpo debe ser un objeto JSON")
+    client_id = str(data.get("client_id") or "")
+    try:
+        uuid.UUID(client_id)
+    except ValueError:
+        return error("client_id inválido")
+    if data.get("payment_method", "efectivo") != "efectivo":
+        return error("Sin conexión solo se aceptan ventas en efectivo")
+    try:
+        quantities = parse_cart(data.get("items"))
+    except ValueError as exc:
+        return error(str(exc))
+    try:
+        created = datetime.fromisoformat(str(data.get("created_at")).replace("Z", "+00:00"))
+    except ValueError:
+        return error("Fecha inválida")
+    if created.tzinfo is None:
+        return error("La fecha debe incluir zona horaria")
+    now = datetime.now(timezone.utc)
+    if created > now + timedelta(minutes=5) or created < now - MAX_OFFLINE_AGE:
+        return error("La fecha de la venta está fuera de rango")
+    created_iso = created.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+
+    db = get_db()
+
+    def run():
+        existing = db.execute("SELECT id FROM sales WHERE client_id = ?", (client_id,)).fetchone()
+        if existing:
+            return {"id": existing["id"], "duplicate": True}
+        return record_sale(
+            db, quantities, "efectivo", allow_short_stock=True, created_at=created_iso,
+            client_id=client_id, offline=True,
+        )
+
+    try:
+        sale = in_transaction(db, run)
+    except ValueError as exc:
+        return error(str(exc))
+    return jsonify(sale), 200 if sale.get("duplicate") else 201
+
+
+# ---------------------------------------------------------- ATH Móvil real
+ATH_FINAL = {"COMPLETED", "CANCEL", "FAILED"}
+
+
+@app.route("/api/ath/payments", methods=["POST"])
+def ath_start_payment():
+    """Crea el cobro en ATH Móvil; el cliente lo aprueba en su teléfono."""
+    if not ath.enabled():
+        return error("ATH Móvil no está configurado (falta ATH_PUBLIC_TOKEN)")
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error("El cuerpo debe ser un objeto JSON")
+    phone = "".join(ch for ch in str(data.get("phone") or "") if ch.isdigit())
+    if len(phone) == 11 and phone.startswith("1"):
+        phone = phone[1:]
+    if len(phone) != 10:
+        return error("Escribe el teléfono de ATH Móvil del cliente (10 dígitos)")
+    try:
+        quantities = parse_cart(data.get("items"))
+        items, totals, _ = price_cart(get_db(), quantities)
+    except ValueError as exc:
+        return error(str(exc))
+    if not (ath.MIN_TOTAL * 100 <= totals["total"] <= ath.MAX_TOTAL * 100):
+        return error(f"ATH Móvil acepta cobros de ${ath.MIN_TOTAL:.2f} a ${ath.MAX_TOTAL:,.2f}")
+
+    try:
+        result = ath.create_payment(
+            phone=phone, total_cents=totals["total"], subtotal_cents=totals["subtotal"],
+            tax_cents=totals["ivu"], items=items, metadata1=BUSINESS_NAME, metadata2=current_user(),
+        )
+    except ath.ATHError as exc:
+        return error(str(exc), 502)
+
+    db = get_db()
+    cur = db.execute(
+        "INSERT INTO ath_payments (created_at, user, ecommerce_id, auth_token, cart, total, status) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'OPEN')",
+        (utc_now_iso(), current_user(), result.get("ecommerceId"), result.get("auth_token"),
+         json.dumps(quantities), from_cents(totals["total"])),
+    )
+    audit(db, "ath_cobro_iniciado", f"cobro {cur.lastrowid} ${from_cents(totals['total']):.2f} tel. ***{phone[-4:]}")
+    return jsonify({"id": cur.lastrowid, "status": "OPEN", "total": from_cents(totals["total"])}), 201
+
+
+def _sale_summary(db, sale_id):
+    row = db.execute(
+        "SELECT id, total, ivu, payment_method, ath_reference FROM sales WHERE id = ?", (sale_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def _get_ath_payment(db, payment_id):
+    return db.execute("SELECT * FROM ath_payments WHERE id = ?", (payment_id,)).fetchone()
+
+
+@app.route("/api/ath/payments/<int:payment_id>", methods=["GET"])
+def ath_payment_status(payment_id):
+    """Consulta el cobro; si el cliente lo confirmó, lo autoriza y registra la venta."""
+    db = get_db()
+    pay = _get_ath_payment(db, payment_id)
+    if pay is None:
+        return error("Cobro no encontrado", 404)
+    if pay["status"] in ATH_FINAL:
+        return jsonify({"id": pay["id"], "status": pay["status"], "sale_id": pay["sale_id"], "message": pay["message"]})
+
+    try:
+        found = ath.find_payment(pay["ecommerce_id"])
+        status = found.get("ecommerceStatus", "OPEN")
+        reference = found.get("referenceNumber") or None
+        if status == "CONFIRM":
+            authorized = ath.authorize(pay["auth_token"])
+            status = authorized.get("ecommerceStatus", status)
+            reference = authorized.get("referenceNumber") or reference
+    except ath.ATHError as exc:
+        return jsonify({"id": pay["id"], "status": pay["status"], "message": str(exc)})
+
+    if status == "COMPLETED":
+        quantities = {int(k): v for k, v in json.loads(pay["cart"]).items()}
+
+        def run():
+            # Releer dentro de la transacción: otro worker pudo registrarla ya.
+            current = _get_ath_payment(db, payment_id)
+            if current["status"] == "COMPLETED":
+                return current["sale_id"]
+            # El cliente ya pagó: se registra aunque el stock haya cambiado.
+            sale = record_sale(db, quantities, "ath_movil", ath_reference=reference,
+                               allow_short_stock=True, user=pay["user"])
+            db.execute(
+                "UPDATE ath_payments SET status = 'COMPLETED', sale_id = ?, reference = ? WHERE id = ?",
+                (sale["id"], reference, payment_id),
+            )
+            return sale["id"]
+
+        sale_id = in_transaction(db, run)
+        return jsonify({"id": payment_id, "status": "COMPLETED", "sale_id": sale_id, "reference": reference,
+                        "sale": _sale_summary(db, sale_id)})
+
+    if status in ("CANCEL", "FAILED"):
+        db.execute("UPDATE ath_payments SET status = ?, message = ? WHERE id = ?",
+                   (status, "El cliente canceló o el cobro expiró", payment_id))
+        audit(db, "ath_cobro_cancelado", f"cobro {payment_id}")
+        return jsonify({"id": payment_id, "status": status, "message": "El cliente canceló o el cobro expiró"})
+
+    return jsonify({"id": payment_id, "status": status})
+
+
+@app.route("/api/ath/payments/<int:payment_id>/cancel", methods=["POST"])
+def ath_cancel(payment_id):
+    db = get_db()
+    pay = _get_ath_payment(db, payment_id)
+    if pay is None:
+        return error("Cobro no encontrado", 404)
+    if pay["status"] in ATH_FINAL:
+        return error("Este cobro ya terminó", 409)
+    try:
+        ath.cancel_payment(pay["ecommerce_id"])
+    except ath.ATHError as exc:
+        return error(str(exc), 502)
+    db.execute("UPDATE ath_payments SET status = 'CANCEL', message = 'Cancelado en caja' WHERE id = ?", (payment_id,))
+    audit(db, "ath_cobro_cancelado", f"cobro {payment_id} (en caja)")
+    return jsonify({"ok": True})
 
 
 @app.route("/api/sales/<int:sale_id>/void", methods=["POST"])
+@owner_only
 def void_sale(sale_id):
-    """Anula una venta: queda en el historial marcada, y el stock se devuelve."""
+    """Anula una venta: queda en el historial marcada, y el stock se devuelve.
+
+    Si se pagó con ATH Móvil real, primero se le devuelve el dinero al cliente.
+    """
     data = request.get_json(silent=True)
     reason = str((data or {}).get("reason") or "").strip() if isinstance(data, dict) else ""
     if not reason:
@@ -591,15 +884,28 @@ def void_sale(sale_id):
         return error(f"Motivo máx. {MAX_REASON_LEN} caracteres")
 
     db = get_db()
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        sale = db.execute("SELECT id, voided_at, total FROM sales WHERE id = ?", (sale_id,)).fetchone()
-        if sale is None:
-            db.execute("ROLLBACK")
-            return error("Venta no encontrada", 404)
-        if sale["voided_at"]:
-            db.execute("ROLLBACK")
-            return error("Esta venta ya está anulada", 409)
+    sale = db.execute("SELECT id, voided_at, total, payment_method, ath_reference FROM sales WHERE id = ?",
+                      (sale_id,)).fetchone()
+    if sale is None:
+        return error("Venta no encontrada", 404)
+    if sale["voided_at"]:
+        return error("Esta venta ya está anulada", 409)
+
+    refunded = ""
+    real_ath = sale["payment_method"] == "ath_movil" and sale["ath_reference"] and not sale["ath_reference"].startswith("ATH-SIM-")
+    if real_ath:
+        if not ath.enabled():
+            return error("Esta venta se pagó con ATH Móvil: configura ATH para poder devolver el dinero")
+        try:
+            ath.refund(sale["ath_reference"], sale["total"], f"Anulación venta {sale_id}")
+        except ath.ATHError as exc:
+            return error(f"No se pudo devolver el pago en ATH Móvil: {exc}", 502)
+        refunded = " (devuelto en ATH Móvil)"
+
+    def run():
+        current = db.execute("SELECT voided_at FROM sales WHERE id = ?", (sale_id,)).fetchone()
+        if current["voided_at"]:
+            raise ValueError("Esta venta ya está anulada")
         for it in db.execute("SELECT product_id, quantity FROM sale_items WHERE sale_id = ?", (sale_id,)).fetchall():
             if it["product_id"] is not None:
                 db.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (it["quantity"], it["product_id"]))
@@ -607,16 +913,17 @@ def void_sale(sale_id):
             "UPDATE sales SET voided_at = ?, void_reason = ?, voided_by = ? WHERE id = ?",
             (utc_now_iso(), reason, current_user(), sale_id),
         )
-        audit(db, "venta_anulada", f"#{sale_id} ${sale['total']:.2f} — {reason}")
-        db.execute("COMMIT")
-    except Exception:
-        if db.in_transaction:
-            db.execute("ROLLBACK")
-        raise
-    return jsonify({"ok": True})
+        audit(db, "venta_anulada", f"#{sale_id} ${sale['total']:.2f}{refunded} — {reason}")
+
+    try:
+        in_transaction(db, run)
+    except ValueError as exc:
+        return error(str(exc), 409)
+    return jsonify({"ok": True, "refunded": bool(refunded)})
 
 
 @app.route("/api/sales", methods=["GET"])
+@owner_only
 def list_sales():
     try:
         limit = int(request.args.get("limit", 20))
@@ -653,6 +960,7 @@ def _period_start(period: str) -> str:
 
 
 @app.route("/api/reports/summary", methods=["GET"])
+@owner_only
 def report_summary():
     period = request.args.get("period", "today")
     if period not in {"today", "week", "month"}:
@@ -707,6 +1015,7 @@ def report_summary():
 
 
 @app.route("/api/reports/low-stock", methods=["GET"])
+@owner_only
 def report_low_stock():
     db = get_db()
     rows = db.execute(
@@ -724,6 +1033,7 @@ def _csv_safe(value):
 
 
 @app.route("/api/reports/sales.csv", methods=["GET"])
+@owner_only
 def export_sales_csv():
     period = request.args.get("period", "month")
     if period not in {"today", "week", "month", "all"}:
@@ -767,6 +1077,7 @@ def export_sales_csv():
 
 
 @app.route("/api/audit", methods=["GET"])
+@owner_only
 def list_audit():
     try:
         limit = max(1, min(int(request.args.get("limit", 50)), MAX_SALES_LIMIT))
@@ -777,6 +1088,7 @@ def list_audit():
 
 
 @app.route("/api/backup", methods=["GET"])
+@owner_only
 def download_backup():
     """Copia consistente de la base de datos, para guardarla fuera del servidor."""
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -794,7 +1106,7 @@ def download_backup():
         data,
         mimetype="application/vnd.sqlite3",
         as_attachment=True,
-        download_name=f"negocito-{datetime.now(LOCAL_TZ):%Y%m%d-%H%M}.db",
+        download_name=f"kaja-{datetime.now(LOCAL_TZ):%Y%m%d-%H%M}.db",
     )
 
 

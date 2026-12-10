@@ -6,6 +6,8 @@ venv/
 .venv/
 .pytest_cache/
 tests/
+kaja.db
+kaja.db-*
 negocito.db
 negocito.db-*
 *.log

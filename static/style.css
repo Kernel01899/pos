@@ -35,7 +35,6 @@ body {
 }
 
 .brand { font-size: 1.2rem; font-weight: 700; }
-.brand span { color: var(--primary); }
 
 .tabs { display: flex; gap: 6px; }
 
@@ -171,3 +170,13 @@ main { max-width: 1000px; margin: 0 auto; padding: 16px; }
 .audit-list li { flex-direction: column; gap: 2px; }
 .audit-list small { color: var(--muted); }
 .legal { text-align: center; font-size: 0.7rem; color: var(--muted); padding: 8px 16px 20px; }
+
+.offline-banner {
+  background: var(--warning-bg); color: var(--warning); border-bottom: 1px solid #fed7aa;
+  text-align: center; font-size: 0.85rem; padding: 6px 12px;
+}
+.offline-banner.is-offline { background: #fef2f2; color: var(--danger); border-color: #fecaca; }
+.offline-banner[hidden], [hidden] { display: none !important; }
+.ath-phone-row input {
+  width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 0.95rem;
+}
