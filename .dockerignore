@@ -20,3 +20,4 @@ requirements-dev.txt
 .env
 pytest.ini
 .env.example
+deploy/

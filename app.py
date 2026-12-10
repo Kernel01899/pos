@@ -1,45 +1,40 @@
 """
 Kaja — punto de venta
-Punto de venta ligero para micronegocios en Puerto Rico: inventario,
-ventas con cálculo automático de IVU, reportes, y un flujo simulado de
-cobro vía "ATH Móvil" (mock — en producción se conectaría a la API real
-de ATH Business en vez de competir con ella).
+Punto de venta para micronegocios en Puerto Rico: inventario, ventas con
+cálculo automático de IVU, reportes y cobro con ATH Móvil.
+
+Una sola instalación sirve a varios negocios. Cada negocio solo ve sus
+datos: PostgreSQL lo garantiza con Row-Level Security (ver schema.sql).
+El creador de la plataforma tiene su propia Consola y no ve el detalle
+de las ventas de los negocios.
 """
 import csv
 import functools
-import hmac
 import io
 import json
 import logging
 import os
-import sqlite3
-import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
-from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from flask import Flask, Response, abort, g, jsonify, render_template, request, send_file
+import psycopg
+from flask import Flask, Response, abort, g, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import ath
-
-APP_DIR = Path(__file__).parent
-# DB_DIR permite montar un volumen de Docker (o cualquier disco persistente)
-# separado del código, para que los datos sobrevivan a un rebuild/redeploy.
-DB_DIR = Path(os.environ.get("DB_DIR", APP_DIR))
-DB_DIR.mkdir(parents=True, exist_ok=True)
-DB_PATH = DB_DIR / "kaja.db"
-# Bases de datos creadas antes del cambio de nombre a Kaja.
-LEGACY_DB_PATH = DB_DIR / "negocito.db"
+import cuentas
+import db as database
+from cuentas import CASHIER, CREATOR, OWNER
 
 # Tasa de IVU por defecto: 11.5% (10.5% estatal + 1% municipal). Cada
 # producto puede tener su propia tasa (p. ej. 0 para artículos exentos).
 DEFAULT_IVU_RATE = 0.115
 # Parte municipal del IVU (1%); el resto de la tasa es la parte estatal.
 MUNICIPAL_IVU_RATE = 0.01
-# Zona horaria del negocio: define qué es "hoy" en los reportes.
+# Zona horaria de los negocios: define qué es "hoy" en los reportes.
 LOCAL_TZ = ZoneInfo(os.environ.get("APP_TZ", "America/Puerto_Rico"))
 
 PAYMENT_METHODS = {"ath_movil", "tarjeta", "efectivo"}
@@ -54,62 +49,37 @@ MAX_STOCK = 1_000_000
 MAX_QTY = 10_000
 MAX_ITEMS = 200
 
-# Datos del comerciante que salen en el recibo.
-BUSINESS_NAME = os.environ.get("BUSINESS_NAME", "Kaja")
-BUSINESS_ADDRESS = os.environ.get("BUSINESS_ADDRESS", "")
-MERCHANT_ID = os.environ.get("MERCHANT_ID", "")  # Núm. de Registro de Comerciante
-
-
-# Roles: el dueño puede todo; el cajero solo vende y ve recibos.
-OWNER, CASHIER = "dueno", "cajero"
-_ROLE_ALIASES = {"dueno": OWNER, "dueño": OWNER, "owner": OWNER, "admin": OWNER, "cajero": CASHIER, "cashier": CASHIER}
-
-
-def _load_users():
-    """Usuarios: {nombre: (clave, rol)}.
-
-    POS_USERS="ana:clave1:dueno,luis:clave2:cajero" (sin rol = dueño), y/o
-    POS_USER/POS_PASSWORD (un solo usuario, dueño).
-    """
-    users = {}
-    if os.environ.get("POS_USER") and os.environ.get("POS_PASSWORD"):
-        users[os.environ["POS_USER"]] = (os.environ["POS_PASSWORD"], OWNER)
-    for entry in filter(None, (p.strip() for p in os.environ.get("POS_USERS", "").split(","))):
-        parts = entry.split(":")
-        name = parts[0]
-        if len(parts) not in (2, 3) or not name or not parts[1]:
-            raise RuntimeError(f"POS_USERS mal formado cerca de {name!r}: usa usuario:clave:rol,usuario2:clave2:rol")
-        role = _ROLE_ALIASES.get(parts[2].strip().lower()) if len(parts) == 3 else OWNER
-        if role is None:
-            raise RuntimeError(f"Rol desconocido para {name!r}: usa dueno o cajero")
-        users[name] = (parts[1], role)
-    return users
-
-
-USERS = _load_users()
-# En Docker REQUIRE_AUTH=1: la app no arranca sin contraseña.
-if os.environ.get("REQUIRE_AUTH") == "1" and not USERS:
-    raise RuntimeError(
-        "Falta la contraseña: define POS_USER y POS_PASSWORD (o POS_USERS) en el archivo .env. "
-        "Para correr sin contraseña a propósito, pon REQUIRE_AUTH=0."
-    )
-
-# Bloqueo por fuerza bruta: tantos intentos fallidos por IP en esta ventana.
+# Bloqueo por fuerza bruta: intentos fallidos por IP o por usuario en esta ventana.
 MAX_LOGIN_FAILURES = 10
 LOGIN_WINDOW = timedelta(minutes=15)
+SESSION_HOURS = int(os.environ.get("SESSION_HOURS", 12))
+
+SECRET_KEY = os.environ.get("SECRET_KEY", "")
+if len(SECRET_KEY) < 32:
+    raise RuntimeError(
+        "Falta SECRET_KEY (mín. 32 caracteres) en el archivo .env. Genera una con: "
+        "python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+    )
 
 log = logging.getLogger("kaja")
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
+app.config.update(
+    SECRET_KEY=SECRET_KEY,
+    MAX_CONTENT_LENGTH=256 * 1024,
+    SESSION_COOKIE_NAME="kaja_session",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    # Pon COOKIE_SECURE=1 cuando Kaja esté detrás de HTTPS.
+    SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE") == "1",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=SESSION_HOURS),
+)
 if os.environ.get("TRUST_PROXY") == "1":
     # Detrás de Caddy/Nginx: usar la IP real del cliente para el bloqueo.
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 
 # ------------------------------------------------------------- Utilidades
-def utc_now_iso() -> str:
-    """Hora UTC sin zona, en el mismo formato que los datos ya guardados."""
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+utc_now_iso = cuentas.utc_now_iso
 
 
 def to_cents(amount) -> int:
@@ -145,12 +115,11 @@ def to_local(iso_utc):
 
 
 def current_user():
-    return g.get("user") or "local"
+    return g.cuenta["username"]
 
 
 def current_role():
-    # Sin usuarios configurados (solo en tu máquina) se actúa como dueño.
-    return g.get("role") or OWNER
+    return g.cuenta["role"]
 
 
 def owner_only(view):
@@ -163,31 +132,35 @@ def owner_only(view):
     return wrapper
 
 
-def audit(db, action, details=""):
+def audit(db, action, details="", user=None):
     db.execute(
-        "INSERT INTO audit_log (created_at, user, action, details) VALUES (?, ?, ?, ?)",
-        (utc_now_iso(), current_user(), action, details),
+        "INSERT INTO audit_log (created_at, usuario, action, details) VALUES (?, ?, ?, ?)",
+        (utc_now_iso(), user or current_user(), action, details),
     )
 
 
-def error(message, status=400):
-    return jsonify({"error": message}), status
+def error(message, status=400, **extra):
+    return jsonify({"error": message, **extra}), status
+
+
+def public_row(row):
+    """Fila para la API: sin negocio_id y con "user" (el nombre de antes)."""
+    out = dict(row)
+    out.pop("negocio_id", None)
+    if "usuario" in out:
+        out["user"] = out.pop("usuario")
+    return out
+
+
+def json_body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else None
 
 
 # ---------------------------------------------------------------- DB setup
-def connect():
-    # isolation_level=None: autocommit; las transacciones de varias
-    # sentencias se abren explícitamente con BEGIN IMMEDIATE.
-    db = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    db.execute("PRAGMA busy_timeout = 10000")
-    return db
-
-
 def get_db():
     if "db" not in g:
-        g.db = connect()
+        g.db = database.DB()
     return g.db
 
 
@@ -198,168 +171,224 @@ def close_db(exc=None):
         db.close()
 
 
-def _columns(db, table):
-    return {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+def in_transaction(db, fn):
+    """Ejecuta fn() dentro de una transacción; si falla, se deshace todo."""
+    db.execute("BEGIN")
+    try:
+        result = fn()
+        db.execute("COMMIT")
+        return result
+    except Exception:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
 
 
-def _migrate_legacy_db_name():
-    """Renombra negocito.db → kaja.db (y sus archivos -wal/-shm) una sola vez."""
-    if DB_PATH.exists() or not LEGACY_DB_PATH.exists():
-        return
-    for suffix in ("-wal", "-shm", ""):
-        src = LEGACY_DB_PATH.with_name(LEGACY_DB_PATH.name + suffix)
-        try:
-            src.rename(DB_PATH.with_name(DB_PATH.name + suffix))
-        except FileNotFoundError:
-            pass  # no existe, u otro worker ya lo movió
+def negocio():
+    """El negocio de la sesión (nombre, datos del recibo, ATH)."""
+    if "negocio" not in g:
+        g.negocio = get_db().execute("SELECT * FROM negocios WHERE id = ?", (g.cuenta["negocio_id"],)).fetchone()
+    return g.negocio
 
 
-def init_db():
-    _migrate_legacy_db_name()
-    db = connect()
-    # WAL permite que los 2 workers de gunicorn lean mientras otro escribe.
-    db.execute("PRAGMA journal_mode = WAL")
-    db.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS products (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            category TEXT DEFAULT 'General',
-            price REAL NOT NULL,
-            stock INTEGER NOT NULL DEFAULT 0,
-            low_stock_threshold INTEGER NOT NULL DEFAULT 5,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS sales (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            subtotal REAL NOT NULL,
-            ivu REAL NOT NULL,
-            total REAL NOT NULL,
-            payment_method TEXT NOT NULL,
-            ath_reference TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS sale_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sale_id INTEGER NOT NULL REFERENCES sales(id),
-            product_id INTEGER,
-            product_name TEXT NOT NULL,
-            quantity INTEGER NOT NULL,
-            unit_price REAL NOT NULL,
-            line_total REAL NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS audit_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            user TEXT NOT NULL,
-            action TEXT NOT NULL,
-            details TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS auth_failures (
-            ip TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS ath_payments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            user TEXT NOT NULL,
-            ecommerce_id TEXT,
-            auth_token TEXT,
-            cart TEXT NOT NULL,
-            total REAL NOT NULL,
-            status TEXT NOT NULL,
-            reference TEXT,
-            sale_id INTEGER REFERENCES sales(id),
-            message TEXT
-        );
-        """
+def ath_cuenta():
+    n = negocio()
+    return ath.Cuenta(
+        cuentas.decrypt_secret(SECRET_KEY, n["ath_public_token"]),
+        cuentas.decrypt_secret(SECRET_KEY, n["ath_private_token"]),
     )
-
-    # Migraciones simples para bases de datos creadas con versiones anteriores.
-    db.execute("BEGIN IMMEDIATE")
-    cols = _columns(db, "products")
-    if "ivu_rate" not in cols:
-        db.execute(f"ALTER TABLE products ADD COLUMN ivu_rate REAL NOT NULL DEFAULT {DEFAULT_IVU_RATE}")
-    if "active" not in cols:
-        db.execute("ALTER TABLE products ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
-    sale_cols = _columns(db, "sales")
-    for col, kind in [
-        ("user", "TEXT"),
-        ("taxable", "REAL"),
-        ("exempt", "REAL"),
-        ("ivu_state", "REAL"),
-        ("ivu_municipal", "REAL"),
-        ("voided_at", "TEXT"),
-        ("void_reason", "TEXT"),
-        ("voided_by", "TEXT"),
-        ("client_id", "TEXT"),
-        ("offline", "INTEGER NOT NULL DEFAULT 0"),
-    ]:
-        if col not in sale_cols:
-            db.execute(f"ALTER TABLE sales ADD COLUMN {col} {kind}")
-    db.execute("CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at)")
-    db.execute("CREATE INDEX IF NOT EXISTS idx_auth_failures_ip ON auth_failures(ip, created_at)")
-    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_client_id ON sales(client_id) WHERE client_id IS NOT NULL")
-    db.execute("CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON sale_items(sale_id)")
-
-    # Seed de ejemplo si la tabla de productos está vacía. Va dentro de la
-    # misma transacción para que dos workers no lo inserten dos veces.
-    if db.execute("SELECT COUNT(*) AS c FROM products").fetchone()["c"] == 0:
-        now = utc_now_iso()
-        db.executemany(
-            "INSERT INTO products (name, category, price, stock, low_stock_threshold, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                ("Café con leche", "Bebidas", 3.50, 40, 10, now),
-                ("Pastelillo de guayaba", "Panadería", 2.25, 25, 8, now),
-                ("Agua 16oz", "Bebidas", 1.50, 60, 15, now),
-                ("Empanada de pollo", "Comida", 3.00, 4, 6, now),
-            ],
-        )
-    db.execute("COMMIT")
-    db.close()
 
 
 # ---------------------------------------------------------- Autenticación
-def _check_password(username, password):
-    expected, _role = USERS.get(username or "", (None, None))
-    # compare_digest también cuando el usuario no existe, para no delatarlo por tiempo.
-    ok = hmac.compare_digest((password or "").encode(), (expected or "\0").encode())
-    return ok and expected is not None
+# Lo que se puede abrir sin sesión.
+PUBLIC_ENDPOINTS = {"healthz", "static", "service_worker", "manifest", "login_page", "api_login"}
+# Lo único que el creador usa fuera de su Consola.
+CREATOR_ENDPOINTS = {"consola_page", "api_me", "api_logout", "api_password", "api_2fa_setup", "api_2fa_enable",
+                     "api_2fa_disable", "consola_negocios", "consola_crear_negocio", "consola_editar_negocio"}
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _wants_json():
+    return request.path.startswith("/api/")
+
+
+def _same_origin():
+    """Defensa contra CSRF además de SameSite=Lax: si el navegador manda Origin, debe ser este sitio."""
+    origin = request.headers.get("Origin")
+    if not origin:
+        return True
+    return urlsplit(origin).netloc == request.host
 
 
 @app.before_request
-def require_auth():
-    if not USERS or request.endpoint in ("healthz", "static", "service_worker", "manifest"):
+def load_session():
+    if request.method in UNSAFE_METHODS and not _same_origin():
+        return error("Origen no permitido", 403)
+    if request.endpoint in PUBLIC_ENDPOINTS or request.endpoint is None:
         return None
 
+    cuenta = None
+    uid = session.get("uid")
+    if uid:
+        cuenta = get_db().execute(
+            "SELECT u.id, u.username, u.role, u.negocio_id, u.active, u.session_version, "
+            "u.totp_secret IS NOT NULL AS has_2fa, n.estado AS negocio_estado "
+            "FROM usuarios u LEFT JOIN negocios n ON n.id = u.negocio_id WHERE u.id = ?",
+            (uid,),
+        ).fetchone()
+        if cuenta is None or not cuenta["active"] or cuenta["session_version"] != session.get("sv"):
+            session.clear()
+            cuenta = None
+    if cuenta is None:
+        if _wants_json():
+            return error("Inicia sesión", 401)
+        return redirect(url_for("login_page"))
+
+    g.cuenta = cuenta
+    if cuenta["role"] == CREATOR:
+        if request.endpoint not in CREATOR_ENDPOINTS:
+            return error("Esto es de los negocios; usa la Consola", 403) if _wants_json() else redirect(url_for("consola_page"))
+        return None
+    if request.endpoint == "consola_page" or request.path.startswith("/api/consola"):
+        return error("Solo el creador de Kaja", 403) if _wants_json() else abort(403)
+    if cuenta["negocio_estado"] == "suspendido" and request.endpoint not in ("api_me", "api_logout"):
+        msg = "Este negocio está suspendido. Comunícate con Kaja."
+        return error(msg, 403) if _wants_json() else Response(msg, 403)
+    # Desde aquí, PostgreSQL solo deja ver y escribir datos de este negocio.
+    get_db().set_negocio(cuenta["negocio_id"])
+    return None
+
+
+def _recent_failures(db, column, value):
+    since = (datetime.now(timezone.utc) - LOGIN_WINDOW).replace(tzinfo=None).isoformat()
+    return db.execute(
+        f"SELECT COUNT(*) AS c FROM auth_failures WHERE {column} = ? AND created_at >= ?", (value, since)
+    ).fetchone()["c"]
+
+
+def _record_failure(db, ip, username):
+    since = (datetime.now(timezone.utc) - LOGIN_WINDOW).replace(tzinfo=None).isoformat()
+    db.execute("INSERT INTO auth_failures (ip, username, created_at) VALUES (?, ?, ?)", (ip, username, utc_now_iso()))
+    db.execute("DELETE FROM auth_failures WHERE created_at < ?", (since,))
+
+
+@app.route("/login")
+def login_page():
+    return render_template("login.html")
+
+
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    data = json_body() or {}
+    username = str(data.get("username") or "").strip().lower()[:cuentas.MAX_USERNAME_LEN]
+    password = str(data.get("password") or "")
     db = get_db()
     ip = request.remote_addr or "?"
-    since = (datetime.now(timezone.utc) - LOGIN_WINDOW).replace(tzinfo=None).isoformat()
-    failures = db.execute(
-        "SELECT COUNT(*) AS c FROM auth_failures WHERE ip = ? AND created_at >= ?", (ip, since)
-    ).fetchone()["c"]
-    if failures >= MAX_LOGIN_FAILURES:
-        return Response("Demasiados intentos. Espera 15 minutos.", 429, {"Retry-After": "900"})
+    if (_recent_failures(db, "ip", ip) >= MAX_LOGIN_FAILURES
+            or _recent_failures(db, "username", username) >= MAX_LOGIN_FAILURES):
+        return error("Demasiados intentos. Espera 15 minutos.", 429)
 
-    auth = request.authorization
-    if auth and auth.type == "basic":
-        if _check_password(auth.username, auth.password):
-            g.user = auth.username
-            g.role = USERS[auth.username][1]
-            if failures:
-                db.execute("DELETE FROM auth_failures WHERE ip = ?", (ip,))
-            return None
-        db.execute("INSERT INTO auth_failures (ip, created_at) VALUES (?, ?)", (ip, utc_now_iso()))
-        db.execute("DELETE FROM auth_failures WHERE created_at < ?", (since,))
-    return Response(
-        "Autenticación requerida", 401, {"WWW-Authenticate": 'Basic realm="Kaja", charset="UTF-8"'}
-    )
+    row = db.execute(
+        "SELECT u.*, n.estado AS negocio_estado FROM usuarios u LEFT JOIN negocios n ON n.id = u.negocio_id "
+        "WHERE u.username = ?",
+        (username,),
+    ).fetchone()
+    if not cuentas.verify_password(row["password_hash"] if row else None, password) or not row["active"]:
+        _record_failure(db, ip, username)
+        return error("Usuario o clave incorrecta", 401)
+    if row["totp_secret"]:
+        if not data.get("code"):
+            return error("Escribe el código de 6 dígitos de tu app de autenticación", 401, need_code=True)
+        if not cuentas.verify_totp(row["totp_secret"], data.get("code")):
+            _record_failure(db, ip, username)
+            return error("Código incorrecto", 401, need_code=True)
+    if row["negocio_estado"] == "suspendido":
+        return error("Este negocio está suspendido. Comunícate con Kaja.", 403)
+
+    if cuentas.needs_rehash(row["password_hash"]):
+        db.execute("UPDATE usuarios SET password_hash = ? WHERE id = ?", (cuentas.hash_password(password), row["id"]))
+    db.execute("UPDATE usuarios SET last_login = ? WHERE id = ?", (utc_now_iso(), row["id"]))
+    db.execute("DELETE FROM auth_failures WHERE ip = ? OR username = ?", (ip, username))
+    if row["negocio_id"] is not None:
+        db.set_negocio(row["negocio_id"])
+        audit(db, "inicio_sesion", f"IP {ip}", user=row["username"])
+
+    session.clear()
+    session.permanent = True
+    session["uid"] = row["id"]
+    session["sv"] = row["session_version"]
+    return jsonify({"ok": True, "role": row["role"], "next": "/consola" if row["role"] == CREATOR else "/"})
+
+
+@app.route("/api/logout", methods=["POST"])
+def api_logout():
+    session.clear()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/me")
+def api_me():
+    c = g.cuenta
+    return jsonify({"username": c["username"], "role": c["role"], "negocio_id": c["negocio_id"],
+                    "has_2fa": c["has_2fa"]})
+
+
+def _bump_session(db, user_id):
+    """Cierra las otras sesiones del usuario (y mantiene la actual si es suya)."""
+    sv = db.execute(
+        "UPDATE usuarios SET session_version = session_version + 1 WHERE id = ? RETURNING session_version", (user_id,)
+    ).fetchone()["session_version"]
+    if session.get("uid") == user_id:
+        session["sv"] = sv
+
+
+@app.route("/api/password", methods=["POST"])
+def api_password():
+    data = json_body() or {}
+    db = get_db()
+    row = db.execute("SELECT password_hash FROM usuarios WHERE id = ?", (g.cuenta["id"],)).fetchone()
+    if not cuentas.verify_password(row["password_hash"], data.get("current")):
+        return error("La clave actual no es correcta", 403)
+    try:
+        new = cuentas.validate_password(data.get("new"))
+    except ValueError as exc:
+        return error(str(exc))
+    db.execute("UPDATE usuarios SET password_hash = ? WHERE id = ?", (cuentas.hash_password(new), g.cuenta["id"]))
+    _bump_session(db, g.cuenta["id"])
+    return jsonify({"ok": True})
+
+
+@app.route("/api/2fa/setup", methods=["POST"])
+def api_2fa_setup():
+    """Paso 1: genera el secreto. Se guarda solo cuando el usuario confirma un código."""
+    secret = cuentas.new_totp_secret()
+    session["totp_pending"] = secret
+    return jsonify({"secret": secret, "uri": cuentas.totp_uri(secret, current_user())})
+
+
+@app.route("/api/2fa/enable", methods=["POST"])
+def api_2fa_enable():
+    secret = session.get("totp_pending")
+    if not secret:
+        return error("Primero pide un secreto nuevo")
+    if not cuentas.verify_totp(secret, (json_body() or {}).get("code")):
+        return error("Código incorrecto: revisa la hora del teléfono e intenta otra vez")
+    db = get_db()
+    db.execute("UPDATE usuarios SET totp_secret = ? WHERE id = ?", (secret, g.cuenta["id"]))
+    session.pop("totp_pending", None)
+    _bump_session(db, g.cuenta["id"])
+    return jsonify({"ok": True})
+
+
+@app.route("/api/2fa/disable", methods=["POST"])
+def api_2fa_disable():
+    db = get_db()
+    row = db.execute("SELECT password_hash FROM usuarios WHERE id = ?", (g.cuenta["id"],)).fetchone()
+    if not cuentas.verify_password(row["password_hash"], (json_body() or {}).get("password")):
+        return error("La clave no es correcta", 403)
+    db.execute("UPDATE usuarios SET totp_secret = NULL WHERE id = ?", (g.cuenta["id"],))
+    _bump_session(db, g.cuenta["id"])
+    return jsonify({"ok": True})
 
 
 @app.after_request
@@ -386,7 +415,12 @@ def too_large(_e):
 # ------------------------------------------------------------------ Pages
 @app.route("/")
 def index():
-    return render_template("index.html", business_name=BUSINESS_NAME)
+    return render_template("index.html", business_name=negocio()["nombre"])
+
+
+@app.route("/consola")
+def consola_page():
+    return render_template("consola.html")
 
 
 @app.route("/sw.js")
@@ -409,6 +443,186 @@ def manifest():
 def healthz():
     get_db().execute("SELECT 1")
     return jsonify({"ok": True})
+
+
+# ---------------------------------------------------- Negocio (Admin dueño)
+NEGOCIO_FIELDS = {"nombre": 120, "direccion": 200, "registro_comerciante": 40}
+
+
+def _negocio_json(n):
+    return {
+        "id": n["id"], "nombre": n["nombre"], "direccion": n["direccion"],
+        "registro_comerciante": n["registro_comerciante"], "plan": n["plan"], "estado": n["estado"],
+        "ath_configurado": bool(n["ath_public_token"]), "ath_devoluciones": bool(n["ath_private_token"]),
+    }
+
+
+@app.route("/api/negocio", methods=["GET"])
+@owner_only
+def get_negocio():
+    return jsonify(_negocio_json(negocio()))
+
+
+@app.route("/api/negocio", methods=["PUT"])
+@owner_only
+def update_negocio():
+    data = json_body()
+    if data is None:
+        return error("El cuerpo debe ser un objeto JSON")
+    db = get_db()
+    changes = []
+    for field, max_len in NEGOCIO_FIELDS.items():
+        if field in data:
+            value = str(data[field] or "").strip()
+            if len(value) > max_len or (field == "nombre" and not value):
+                return error(f"{field}: requerido y máx. {max_len} caracteres")
+            db.execute(f"UPDATE negocios SET {field} = ? WHERE id = ?", (value, g.cuenta["negocio_id"]))
+            changes.append(field)
+    # Tokens de ATH Móvil: se guardan cifrados; "" los borra.
+    for field in ("ath_public_token", "ath_private_token"):
+        if field in data:
+            value = str(data[field] or "").strip()
+            if len(value) > 200:
+                return error("Token demasiado largo")
+            db.execute(f"UPDATE negocios SET {field} = ? WHERE id = ?",
+                       (cuentas.encrypt_secret(SECRET_KEY, value), g.cuenta["negocio_id"]))
+            changes.append(field)
+    g.pop("negocio", None)
+    audit(db, "negocio_editado", ", ".join(changes) or "sin cambios")
+    return jsonify(_negocio_json(negocio()))
+
+
+# ---------------------------------------------------- Usuarios (Admin dueño)
+@app.route("/api/usuarios", methods=["GET"])
+@owner_only
+def list_usuarios():
+    rows = get_db().execute(
+        "SELECT id, username, role, active, last_login, created_at, totp_secret IS NOT NULL AS has_2fa "
+        "FROM usuarios WHERE negocio_id = ? ORDER BY username",
+        (g.cuenta["negocio_id"],),
+    ).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/usuarios", methods=["POST"])
+@owner_only
+def create_usuario():
+    data = json_body() or {}
+    db = get_db()
+    try:
+        uid = cuentas.crear_usuario(db, g.cuenta["negocio_id"], data.get("username"), data.get("password"),
+                                    data.get("role", CASHIER))
+    except ValueError as exc:
+        return error(str(exc))
+    except psycopg.errors.UniqueViolation:
+        return error("Ese usuario ya existe")
+    row = db.execute("SELECT id, username, role, active FROM usuarios WHERE id = ?", (uid,)).fetchone()
+    audit(db, "usuario_creado", f"{row['username']} ({row['role']})")
+    return jsonify(dict(row)), 201
+
+
+@app.route("/api/usuarios/<int:user_id>", methods=["PUT"])
+@owner_only
+def update_usuario(user_id):
+    data = json_body()
+    if data is None:
+        return error("El cuerpo debe ser un objeto JSON")
+    db = get_db()
+    row = db.execute("SELECT * FROM usuarios WHERE id = ? AND negocio_id = ?",
+                     (user_id, g.cuenta["negocio_id"])).fetchone()
+    if row is None:
+        return error("Usuario no encontrado", 404)
+    is_me = user_id == g.cuenta["id"]
+    changes = []
+    if "role" in data and data["role"] != row["role"]:
+        if data["role"] not in cuentas.ROLES_NEGOCIO:
+            return error("Rol desconocido: usa dueno o cajero")
+        if is_me:
+            return error("No puedes quitarte el rol de dueño a ti mismo")
+        db.execute("UPDATE usuarios SET role = ? WHERE id = ?", (data["role"], user_id))
+        changes.append(f"rol {row['role']} → {data['role']}")
+    if "active" in data and bool(data["active"]) != bool(row["active"]):
+        if is_me:
+            return error("No puedes desactivarte a ti mismo")
+        db.execute("UPDATE usuarios SET active = ? WHERE id = ?", (1 if data["active"] else 0, user_id))
+        changes.append("activado" if data["active"] else "desactivado")
+    if data.get("password"):
+        try:
+            new = cuentas.validate_password(data["password"])
+        except ValueError as exc:
+            return error(str(exc))
+        db.execute("UPDATE usuarios SET password_hash = ? WHERE id = ?", (cuentas.hash_password(new), user_id))
+        changes.append("clave cambiada")
+    if data.get("reset_2fa"):
+        db.execute("UPDATE usuarios SET totp_secret = NULL WHERE id = ?", (user_id,))
+        changes.append("2FA quitado")
+    if changes:
+        _bump_session(db, user_id)  # sus sesiones abiertas se cierran
+        audit(db, "usuario_editado", f"{row['username']}: {', '.join(changes)}")
+    out = db.execute("SELECT id, username, role, active FROM usuarios WHERE id = ?", (user_id,)).fetchone()
+    return jsonify(dict(out))
+
+
+# ------------------------------------------------------- Consola del creador
+@app.route("/api/consola/negocios", methods=["GET"])
+def consola_negocios():
+    """Lista de negocios con totales. El creador no ve ventas una por una."""
+    db = get_db()
+    since = (datetime.now(timezone.utc) - timedelta(days=30)).replace(tzinfo=None).isoformat()
+    db.set_consola(True)
+    try:
+        rows = db.execute(
+            """
+            SELECT n.id, n.nombre, n.plan, n.estado, n.created_at,
+                   (SELECT COUNT(*) FROM usuarios u WHERE u.negocio_id = n.id AND u.active = 1) AS usuarios,
+                   (SELECT MAX(u.last_login) FROM usuarios u WHERE u.negocio_id = n.id) AS ultimo_login,
+                   COUNT(s.id) AS ventas_30d,
+                   ROUND(COALESCE(SUM(s.total), 0)::numeric, 2) AS total_30d,
+                   (SELECT MAX(s2.created_at) FROM sales s2 WHERE s2.negocio_id = n.id) AS ultima_venta
+            FROM negocios n
+            LEFT JOIN sales s ON s.negocio_id = n.id AND s.created_at >= ? AND s.voided_at IS NULL
+            GROUP BY n.id
+            ORDER BY n.nombre
+            """,
+            (since,),
+        ).fetchall()
+    finally:
+        db.set_consola(False)
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/consola/negocios", methods=["POST"])
+def consola_crear_negocio():
+    data = json_body() or {}
+    if not data.get("dueno") or not data.get("clave"):
+        return error("Indica el usuario y la clave del dueño")
+    db = get_db()
+    try:
+        nid = in_transaction(db, lambda: cuentas.crear_negocio(
+            db, data.get("nombre"), dueno=data.get("dueno"), clave=data.get("clave"),
+            plan=data.get("plan", "basico"), estado=data.get("estado", "activo"), ejemplo=bool(data.get("ejemplo")),
+        ))
+    except ValueError as exc:
+        return error(str(exc))
+    log.info("Negocio %s creado por %s", nid, current_user())
+    return jsonify(_negocio_json(db.execute("SELECT * FROM negocios WHERE id = ?", (nid,)).fetchone())), 201
+
+
+@app.route("/api/consola/negocios/<int:negocio_id>", methods=["PUT"])
+def consola_editar_negocio(negocio_id):
+    data = json_body() or {}
+    db = get_db()
+    if db.execute("SELECT 1 FROM negocios WHERE id = ?", (negocio_id,)).fetchone() is None:
+        return error("Negocio no encontrado", 404)
+    if "estado" in data:
+        if data["estado"] not in cuentas.ESTADOS:
+            return error("Estado desconocido")
+        db.execute("UPDATE negocios SET estado = ? WHERE id = ?", (data["estado"], negocio_id))
+    if "plan" in data:
+        if data["plan"] not in cuentas.PLANES:
+            return error("Plan desconocido")
+        db.execute("UPDATE negocios SET plan = ? WHERE id = ?", (data["plan"], negocio_id))
+    return jsonify(_negocio_json(db.execute("SELECT * FROM negocios WHERE id = ?", (negocio_id,)).fetchone()))
 
 
 # ------------------------------------------------------------- Productos
@@ -461,9 +675,12 @@ def validate_product(data, current=None):
     }, None
 
 
-def get_product(db, product_id):
+def get_product(db, product_id, for_update=False):
+    # FOR UPDATE: dentro de una venta, bloquea la fila para que dos cajas no
+    # vendan la misma última unidad.
     return db.execute(
-        f"SELECT {PRODUCT_COLUMNS} FROM products WHERE id = ? AND active = 1", (product_id,)
+        f"SELECT {PRODUCT_COLUMNS} FROM products WHERE id = ? AND active = 1" + (" FOR UPDATE" if for_update else ""),
+        (product_id,),
     ).fetchone()
 
 
@@ -473,10 +690,11 @@ def config():
         {
             "default_ivu_rate": DEFAULT_IVU_RATE,
             "payment_methods": sorted(PAYMENT_METHODS),
-            "business_name": BUSINESS_NAME,
+            "business_name": negocio()["nombre"],
+            "negocio_id": g.cuenta["negocio_id"],
             "user": current_user(),
             "role": current_role(),
-            "ath_enabled": ath.enabled(),
+            "ath_enabled": ath_cuenta().enabled,
         }
     )
 
@@ -571,7 +789,7 @@ def price_cart(db, quantities, allow_short_stock=False):
     subtotal_by_rate = {}
     warnings = []
     for pid, qty in quantities.items():
-        product = get_product(db, pid)
+        product = get_product(db, pid, for_update=db.in_transaction)
         if product is None:
             raise ValueError(f"Producto {pid} no existe")
         if product["stock"] < qty:
@@ -601,12 +819,12 @@ def price_cart(db, quantities, allow_short_stock=False):
 
 def record_sale(db, quantities, payment_method, *, ath_reference=None, allow_short_stock=False,
                 created_at=None, client_id=None, offline=False, user=None):
-    """Guarda la venta y baja el stock. Debe llamarse dentro de BEGIN IMMEDIATE."""
+    """Guarda la venta y baja el stock. Debe llamarse dentro de in_transaction()."""
     items, totals, warnings = price_cart(db, quantities, allow_short_stock)
     now = created_at or utc_now_iso()
     user = user or current_user()
     cur = db.execute(
-        "INSERT INTO sales (created_at, subtotal, ivu, total, payment_method, ath_reference, user, "
+        "INSERT INTO sales (created_at, subtotal, ivu, total, payment_method, ath_reference, usuario, "
         "taxable, exempt, ivu_state, ivu_municipal, client_id, offline) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
@@ -633,10 +851,7 @@ def record_sale(db, quantities, payment_method, *, ath_reference=None, allow_sho
         detail += " (sin conexión)"
     if warnings:
         detail += " — stock insuficiente: " + "; ".join(warnings)
-    db.execute(
-        "INSERT INTO audit_log (created_at, user, action, details) VALUES (?, ?, ?, ?)",
-        (utc_now_iso(), user, "venta", detail),
-    )
+    audit(db, "venta", detail, user=user)
     return {
         "id": sale_id,
         "created_at": now,
@@ -650,19 +865,6 @@ def record_sale(db, quantities, payment_method, *, ath_reference=None, allow_sho
     }
 
 
-def in_transaction(db, fn):
-    """Ejecuta fn() dentro de BEGIN IMMEDIATE; ValueError → 400 con rollback."""
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        result = fn()
-        db.execute("COMMIT")
-        return result
-    except Exception:
-        if db.in_transaction:
-            db.execute("ROLLBACK")
-        raise
-
-
 @app.route("/api/sales", methods=["POST"])
 def create_sale():
     data = request.get_json(silent=True)
@@ -671,14 +873,14 @@ def create_sale():
     payment_method = data.get("payment_method", "efectivo")
     if payment_method not in PAYMENT_METHODS:
         return error("Método de pago inválido")
-    if payment_method == "ath_movil" and ath.enabled():
+    if payment_method == "ath_movil" and ath_cuenta().enabled:
         return error("Con ATH Móvil real, el cobro se inicia en /api/ath/payments")
     try:
         quantities = parse_cart(data.get("items"))
     except ValueError as exc:
         return error(str(exc))
 
-    # --- Simulación de cobro ATH Móvil (solo si no hay ATH_PUBLIC_TOKEN) ---
+    # --- Simulación de cobro ATH Móvil (si el negocio no puso sus tokens) ---
     ath_reference = None
     if payment_method == "ath_movil":
         ath_reference = f"ATH-SIM-{uuid.uuid4().hex[:8].upper()}"
@@ -730,11 +932,12 @@ def sync_offline_sale():
 
     db = get_db()
 
+    def existing():
+        row = db.execute("SELECT id FROM sales WHERE client_id = ?", (client_id,)).fetchone()
+        return {"id": row["id"], "duplicate": True} if row else None
+
     def run():
-        existing = db.execute("SELECT id FROM sales WHERE client_id = ?", (client_id,)).fetchone()
-        if existing:
-            return {"id": existing["id"], "duplicate": True}
-        return record_sale(
+        return existing() or record_sale(
             db, quantities, "efectivo", allow_short_stock=True, created_at=created_iso,
             client_id=client_id, offline=True,
         )
@@ -743,6 +946,9 @@ def sync_offline_sale():
         sale = in_transaction(db, run)
     except ValueError as exc:
         return error(str(exc))
+    except psycopg.errors.UniqueViolation:
+        # Llegó dos veces a la vez: la otra petición ya la guardó.
+        sale = existing()
     return jsonify(sale), 200 if sale.get("duplicate") else 201
 
 
@@ -753,8 +959,9 @@ ATH_FINAL = {"COMPLETED", "CANCEL", "FAILED"}
 @app.route("/api/ath/payments", methods=["POST"])
 def ath_start_payment():
     """Crea el cobro en ATH Móvil; el cliente lo aprueba en su teléfono."""
-    if not ath.enabled():
-        return error("ATH Móvil no está configurado (falta ATH_PUBLIC_TOKEN)")
+    cuenta = ath_cuenta()
+    if not cuenta.enabled:
+        return error("ATH Móvil no está configurado: el dueño pone los tokens en Admin")
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return error("El cuerpo debe ser un objeto JSON")
@@ -772,16 +979,16 @@ def ath_start_payment():
         return error(f"ATH Móvil acepta cobros de ${ath.MIN_TOTAL:.2f} a ${ath.MAX_TOTAL:,.2f}")
 
     try:
-        result = ath.create_payment(
+        result = cuenta.create_payment(
             phone=phone, total_cents=totals["total"], subtotal_cents=totals["subtotal"],
-            tax_cents=totals["ivu"], items=items, metadata1=BUSINESS_NAME, metadata2=current_user(),
+            tax_cents=totals["ivu"], items=items, metadata1=negocio()["nombre"], metadata2=current_user(),
         )
     except ath.ATHError as exc:
         return error(str(exc), 502)
 
     db = get_db()
     cur = db.execute(
-        "INSERT INTO ath_payments (created_at, user, ecommerce_id, auth_token, cart, total, status) "
+        "INSERT INTO ath_payments (created_at, usuario, ecommerce_id, auth_token, cart, total, status) "
         "VALUES (?, ?, ?, ?, ?, ?, 'OPEN')",
         (utc_now_iso(), current_user(), result.get("ecommerceId"), result.get("auth_token"),
          json.dumps(quantities), from_cents(totals["total"])),
@@ -797,8 +1004,10 @@ def _sale_summary(db, sale_id):
     return dict(row) if row else None
 
 
-def _get_ath_payment(db, payment_id):
-    return db.execute("SELECT * FROM ath_payments WHERE id = ?", (payment_id,)).fetchone()
+def _get_ath_payment(db, payment_id, for_update=False):
+    return db.execute(
+        "SELECT * FROM ath_payments WHERE id = ?" + (" FOR UPDATE" if for_update else ""), (payment_id,)
+    ).fetchone()
 
 
 @app.route("/api/ath/payments/<int:payment_id>", methods=["GET"])
@@ -811,12 +1020,13 @@ def ath_payment_status(payment_id):
     if pay["status"] in ATH_FINAL:
         return jsonify({"id": pay["id"], "status": pay["status"], "sale_id": pay["sale_id"], "message": pay["message"]})
 
+    cuenta = ath_cuenta()
     try:
-        found = ath.find_payment(pay["ecommerce_id"])
+        found = cuenta.find_payment(pay["ecommerce_id"])
         status = found.get("ecommerceStatus", "OPEN")
         reference = found.get("referenceNumber") or None
         if status == "CONFIRM":
-            authorized = ath.authorize(pay["auth_token"])
+            authorized = cuenta.authorize(pay["auth_token"])
             status = authorized.get("ecommerceStatus", status)
             reference = authorized.get("referenceNumber") or reference
     except ath.ATHError as exc:
@@ -826,13 +1036,13 @@ def ath_payment_status(payment_id):
         quantities = {int(k): v for k, v in json.loads(pay["cart"]).items()}
 
         def run():
-            # Releer dentro de la transacción: otro worker pudo registrarla ya.
-            current = _get_ath_payment(db, payment_id)
+            # Releer con candado: otro worker pudo registrarla ya.
+            current = _get_ath_payment(db, payment_id, for_update=True)
             if current["status"] == "COMPLETED":
                 return current["sale_id"]
             # El cliente ya pagó: se registra aunque el stock haya cambiado.
             sale = record_sale(db, quantities, "ath_movil", ath_reference=reference,
-                               allow_short_stock=True, user=pay["user"])
+                               allow_short_stock=True, user=pay["usuario"])
             db.execute(
                 "UPDATE ath_payments SET status = 'COMPLETED', sale_id = ?, reference = ? WHERE id = ?",
                 (sale["id"], reference, payment_id),
@@ -861,7 +1071,7 @@ def ath_cancel(payment_id):
     if pay["status"] in ATH_FINAL:
         return error("Este cobro ya terminó", 409)
     try:
-        ath.cancel_payment(pay["ecommerce_id"])
+        ath_cuenta().cancel_payment(pay["ecommerce_id"])
     except ath.ATHError as exc:
         return error(str(exc), 502)
     db.execute("UPDATE ath_payments SET status = 'CANCEL', message = 'Cancelado en caja' WHERE id = ?", (payment_id,))
@@ -894,16 +1104,17 @@ def void_sale(sale_id):
     refunded = ""
     real_ath = sale["payment_method"] == "ath_movil" and sale["ath_reference"] and not sale["ath_reference"].startswith("ATH-SIM-")
     if real_ath:
-        if not ath.enabled():
+        cuenta = ath_cuenta()
+        if not cuenta.enabled:
             return error("Esta venta se pagó con ATH Móvil: configura ATH para poder devolver el dinero")
         try:
-            ath.refund(sale["ath_reference"], sale["total"], f"Anulación venta {sale_id}")
+            cuenta.refund(sale["ath_reference"], sale["total"], f"Anulación venta {sale_id}")
         except ath.ATHError as exc:
             return error(f"No se pudo devolver el pago en ATH Móvil: {exc}", 502)
         refunded = " (devuelto en ATH Móvil)"
 
     def run():
-        current = db.execute("SELECT voided_at FROM sales WHERE id = ?", (sale_id,)).fetchone()
+        current = db.execute("SELECT voided_at FROM sales WHERE id = ? FOR UPDATE", (sale_id,)).fetchone()
         if current["voided_at"]:
             raise ValueError("Esta venta ya está anulada")
         for it in db.execute("SELECT product_id, quantity FROM sale_items WHERE sale_id = ?", (sale_id,)).fetchall():
@@ -933,13 +1144,12 @@ def list_sales():
 
     db = get_db()
     rows = db.execute("SELECT * FROM sales ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    sales = {r["id"]: {**dict(r), "items": []} for r in rows}
+    sales = {r["id"]: {**public_row(r), "items": []} for r in rows}
     if sales:
-        placeholders = ",".join("?" * len(sales))
         for i in db.execute(
             "SELECT sale_id, product_name, quantity, unit_price, line_total FROM sale_items "
-            f"WHERE sale_id IN ({placeholders}) ORDER BY id",
-            list(sales),
+            "WHERE sale_id = ANY(?) ORDER BY id",
+            (list(sales),),
         ):
             item = dict(i)
             sales[item.pop("sale_id")]["items"].append(item)
@@ -978,7 +1188,7 @@ def report_summary():
     ).fetchone()["c"]
 
     by_method = db.execute(
-        "SELECT payment_method, COUNT(*) AS count, ROUND(COALESCE(SUM(total),0), 2) AS total "
+        "SELECT payment_method, COUNT(*) AS count, ROUND(COALESCE(SUM(total),0)::numeric, 2) AS total "
         "FROM sales WHERE created_at >= ? AND voided_at IS NULL GROUP BY payment_method ORDER BY total DESC",
         (start,),
     ).fetchall()
@@ -987,8 +1197,8 @@ def report_summary():
     # no parta sus ventas en dos; se muestra el nombre actual.
     top_products = db.execute(
         """
-        SELECT COALESCE(p.name, MAX(si.product_name)) AS product_name,
-               SUM(si.quantity) AS qty, ROUND(SUM(si.line_total), 2) AS revenue
+        SELECT COALESCE(MAX(p.name), MAX(si.product_name)) AS product_name,
+               SUM(si.quantity) AS qty, ROUND(SUM(si.line_total)::numeric, 2) AS revenue
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id
         LEFT JOIN products p ON p.id = si.product_id
@@ -1056,7 +1266,7 @@ def export_sales_csv():
     for r in rows:
         w.writerow(
             [_csv_safe(v) for v in (
-                r["id"], to_local(r["created_at"]).strftime("%Y-%m-%d %H:%M:%S"), r["user"] or "",
+                r["id"], to_local(r["created_at"]).strftime("%Y-%m-%d %H:%M:%S"), r["usuario"] or "",
                 r["payment_method"], r["ath_reference"] or "",
                 r["taxable"] if r["taxable"] is not None else r["subtotal"],
                 r["exempt"] if r["exempt"] is not None else 0,
@@ -1084,29 +1294,27 @@ def list_audit():
     except ValueError:
         return error("limit debe ser un número entero")
     rows = get_db().execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    return jsonify([dict(r) for r in rows])
+    return jsonify([public_row(r) for r in rows])
 
 
 @app.route("/api/backup", methods=["GET"])
 @owner_only
 def download_backup():
-    """Copia consistente de la base de datos, para guardarla fuera del servidor."""
-    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-    tmp.close()
-    try:
-        dest = sqlite3.connect(tmp.name)
-        with dest:
-            get_db().backup(dest)
-        dest.close()
-        audit(get_db(), "backup_descargado")
-        data = io.BytesIO(Path(tmp.name).read_bytes())
-    finally:
-        os.unlink(tmp.name)
-    return send_file(
-        data,
-        mimetype="application/vnd.sqlite3",
-        as_attachment=True,
-        download_name=f"kaja-{datetime.now(LOCAL_TZ):%Y%m%d-%H%M}.db",
+    """Todos los datos de este negocio en un archivo JSON, para guardarlo fuera del servidor.
+
+    La copia completa del servidor (todos los negocios) la hace el servicio
+    "backup" de Docker Compose con pg_dump.
+    """
+    db = get_db()
+    data = {"kaja_export": 1, "exported_at": utc_now_iso(), "negocio": _negocio_json(negocio())}
+    for table in ("products", "sales", "sale_items", "audit_log"):
+        # RLS: solo salen las filas de este negocio.
+        data[table] = [public_row(r) for r in db.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()]
+    audit(db, "backup_descargado")
+    return Response(
+        json.dumps(data, ensure_ascii=False, indent=1),
+        mimetype="application/json",
+        headers={"Content-Disposition": f'attachment; filename="kaja-{datetime.now(LOCAL_TZ):%Y%m%d-%H%M}.json"'},
     )
 
 
@@ -1120,23 +1328,22 @@ def receipt(sale_id):
         "SELECT product_name, quantity, unit_price, line_total FROM sale_items WHERE sale_id = ? ORDER BY id",
         (sale_id,),
     ).fetchall()
+    n = negocio()
     return render_template(
         "receipt.html",
-        sale=sale,
+        sale=public_row(sale),
         items=items,
         when=to_local(sale["created_at"]),
-        business_name=BUSINESS_NAME,
-        business_address=BUSINESS_ADDRESS,
-        merchant_id=MERCHANT_ID,
+        business_name=n["nombre"],
+        business_address=n["direccion"],
+        merchant_id=n["registro_comerciante"],
         payment_label={"ath_movil": "ATH Móvil", "tarjeta": "Tarjeta", "efectivo": "Efectivo"},
     )
 
 
 # Se ejecuta al importar el módulo (funciona tanto con `python app.py`
 # como al servirse vía gunicorn/WSGI, que no pasa por __main__).
-init_db()
-if not USERS:
-    log.warning("POS_USER/POS_PASSWORD no están definidos: la app no pide contraseña.")
+database.init_schema()
 
 if __name__ == "__main__":
     # Modo desarrollo: solo escucha en esta máquina y sin debugger, salvo que

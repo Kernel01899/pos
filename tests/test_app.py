@@ -1,6 +1,3 @@
-import importlib
-import sqlite3
-import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -130,36 +127,3 @@ def test_summary_rejects_unknown_period(client):
 def test_low_stock(client):
     names = [p["name"] for p in client.get("/api/reports/low-stock").get_json()]
     assert names == ["Empanada de pollo"]
-
-
-# --------------------------------------------------------------- Seguridad
-def test_basic_auth(tmp_path, monkeypatch):
-    monkeypatch.setenv("DB_DIR", str(tmp_path))
-    monkeypatch.setenv("POS_USER", "caja")
-    monkeypatch.setenv("POS_PASSWORD", "secreto")
-    sys.modules.pop("app", None)
-    client = importlib.import_module("app").app.test_client()
-    sys.modules.pop("app", None)
-    assert client.get("/api/products").status_code == 401
-    assert client.get("/api/products", auth=("caja", "mal")).status_code == 401
-    assert client.get("/api/products", auth=("caja", "secreto")).status_code == 200
-    assert client.get("/healthz").status_code == 200
-
-
-def test_migrates_old_database(tmp_path, monkeypatch):
-    # Base de datos con el esquema anterior (sin ivu_rate ni active).
-    db = sqlite3.connect(tmp_path / "negocito.db")
-    db.execute(
-        "CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, "
-        "category TEXT DEFAULT 'General', price REAL NOT NULL, stock INTEGER NOT NULL DEFAULT 0, "
-        "low_stock_threshold INTEGER NOT NULL DEFAULT 5, created_at TEXT NOT NULL)"
-    )
-    db.execute("INSERT INTO products (name, price, stock, created_at) VALUES ('Viejo', 1, 3, '2026-01-01')")
-    db.commit()
-    db.close()
-    monkeypatch.setenv("DB_DIR", str(tmp_path))
-    sys.modules.pop("app", None)
-    client = importlib.import_module("app").app.test_client()
-    sys.modules.pop("app", None)
-    prods = client.get("/api/products").get_json()
-    assert [(p["name"], p["ivu_rate"]) for p in prods] == [("Viejo", 0.115)]

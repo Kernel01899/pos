@@ -1,23 +1,10 @@
 import csv
-import importlib
 import io
-import sqlite3
-import sys
+import json
 
 import pytest
 
-
-def load_app(tmp_path, monkeypatch, **env):
-    monkeypatch.setenv("DB_DIR", str(tmp_path))
-    for key in ("POS_USER", "POS_PASSWORD", "POS_USERS", "REQUIRE_AUTH"):
-        monkeypatch.delenv(key, raising=False)
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    sys.modules.pop("app", None)
-    try:
-        return importlib.import_module("app")
-    finally:
-        sys.modules.pop("app", None)
+from conftest import CASHIER, OWNER, login
 
 
 def sell(client, pid, qty=1, method="efectivo", **kw):
@@ -25,35 +12,23 @@ def sell(client, pid, qty=1, method="efectivo", **kw):
 
 
 # --------------------------------------------------------------- Seguridad
-def test_require_auth_refuses_to_start_without_password(tmp_path, monkeypatch):
-    with pytest.raises(RuntimeError, match="contraseña"):
-        load_app(tmp_path, monkeypatch, REQUIRE_AUTH="1")
-
-
-def test_multiple_users_and_sale_records_user(tmp_path, monkeypatch):
-    m = load_app(tmp_path, monkeypatch, REQUIRE_AUTH="1", POS_USERS="ana:clave1,luis:clave2")
-    c = m.app.test_client()
-    pid = c.get("/api/products", auth=("ana", "clave1")).get_json()[0]["id"]
-    sale = sell(c, pid, auth=("luis", "clave2")).get_json()
+def test_sale_records_user(app_module, client, cashier, products):
+    sale = sell(cashier, products["Agua 16oz"]["id"]).get_json()
     assert sale["user"] == "luis"
-    audit = c.get("/api/audit", auth=("ana", "clave1")).get_json()
+    audit = client.get("/api/audit").get_json()
     assert audit[0]["user"] == "luis" and audit[0]["action"] == "venta"
 
 
-def test_bad_users_format(tmp_path, monkeypatch):
-    with pytest.raises(RuntimeError, match="POS_USERS"):
-        load_app(tmp_path, monkeypatch, POS_USERS="sinclave")
-
-
-def test_lockout_after_failures(tmp_path, monkeypatch):
-    m = load_app(tmp_path, monkeypatch, POS_USER="caja", POS_PASSWORD="secreto")
-    c = m.app.test_client()
-    for _ in range(m.MAX_LOGIN_FAILURES):
-        assert c.get("/api/products", auth=("caja", "mal")).status_code == 401
-    # Bloqueado aunque ahora ponga la clave correcta.
-    assert c.get("/api/products", auth=("caja", "secreto")).status_code == 429
-    # Otra IP no está bloqueada.
-    assert c.get("/api/products", auth=("caja", "secreto"), environ_base={"REMOTE_ADDR": "10.0.0.9"}).status_code == 200
+def test_lockout_after_failures(app_module, negocio_id):
+    c = app_module.app.test_client()
+    for _ in range(app_module.MAX_LOGIN_FAILURES):
+        assert c.post("/api/login", json={"username": "ana", "password": "mal"}).status_code == 401
+    # Bloqueado aunque ahora ponga la clave correcta, y desde otra IP también (por usuario).
+    assert c.post("/api/login", json={"username": "ana", "password": OWNER[1]}).status_code == 429
+    other_ip = {"REMOTE_ADDR": "10.0.0.9"}
+    assert c.post("/api/login", json={"username": "ana", "password": OWNER[1]}, environ_base=other_ip).status_code == 429
+    # Otro usuario desde otra IP sí puede entrar.
+    assert c.post("/api/login", json={"username": "luis", "password": CASHIER[1]}, environ_base=other_ip).status_code == 200
 
 
 def test_security_headers(client):
@@ -105,16 +80,15 @@ def test_ivu_split_state_and_municipal(client):
     assert sale["ivu"] == 1.85 and sale["total"] == 26.85
 
 
-def test_receipt_page(tmp_path, monkeypatch):
-    m = load_app(tmp_path, monkeypatch, BUSINESS_NAME="Colmado <Ana>", MERCHANT_ID="1234567-0011")
-    c = m.app.test_client()
-    pid = c.get("/api/products").get_json()[0]["id"]
-    sale = sell(c, pid, method="ath_movil").get_json()
-    html = c.get(f"/recibo/{sale['id']}").get_data(as_text=True)
+def test_receipt_page(client):
+    client.put("/api/negocio", json={"nombre": "Colmado <Ana>", "registro_comerciante": "1234567-0011"})
+    pid = client.get("/api/products").get_json()[0]["id"]
+    sale = sell(client, pid, method="ath_movil").get_json()
+    html = client.get(f"/recibo/{sale['id']}").get_data(as_text=True)
     assert "Colmado &lt;Ana&gt;" in html  # escapado
     assert "1234567-0011" in html and "IVU estatal" in html and "IVU municipal" in html
-    assert sale["ath_reference"] in html
-    assert c.get("/recibo/9999").status_code == 404
+    assert sale["ath_reference"] in html and "Atendido por: ana" in html
+    assert client.get("/recibo/9999").status_code == 404
 
 
 # ---------------------------------------------------------------- Anulación
@@ -152,25 +126,14 @@ def test_csv_export(client, products):
 
 
 # ------------------------------------------------------------------ Backups
-def test_backup_download(client, products):
+def test_backup_download_is_this_business_only(client, products):
     sell(client, products["Agua 16oz"]["id"])
     r = client.get("/api/backup")
-    assert r.status_code == 200 and r.data[:16] == b"SQLite format 3\x00"
-
-
-def test_backup_script_keeps_last_n(app_module, monkeypatch, tmp_path):
-    sys.modules.pop("backup", None)
-    monkeypatch.setenv("BACKUP_KEEP", "2")
-    backup = importlib.import_module("backup")
-    sys.modules.pop("backup", None)
-    made = []
-    for i in range(3):
-        monkeypatch.setattr(backup, "datetime", type("D", (), {"now": staticmethod(lambda i=i: __import__("datetime").datetime(2026, 1, 1, 0, 0, i))}))
-        made.append(backup.backup_once())
-    left = sorted(p.name for p in (tmp_path / "backups").glob("*.db"))
-    assert left == [made[1].name, made[2].name]
-    db = sqlite3.connect(made[2])
-    assert db.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 4
+    assert r.status_code == 200 and "attachment" in r.headers["Content-Disposition"]
+    data = json.loads(r.data)
+    assert data["negocio"]["nombre"] == "Colmado Demo"
+    assert len(data["products"]) == 4 and len(data["sales"]) == 1 and len(data["sale_items"]) == 1
+    assert "negocio_id" not in data["sales"][0]
 
 
 def test_audit_logs_product_changes(client, products):

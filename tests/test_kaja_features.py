@@ -1,46 +1,19 @@
-import importlib
-import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 
-def load_app(tmp_path, monkeypatch, **env):
-    monkeypatch.setenv("DB_DIR", str(tmp_path))
-    for key in ("POS_USER", "POS_PASSWORD", "POS_USERS", "REQUIRE_AUTH", "ATH_PUBLIC_TOKEN", "ATH_PRIVATE_TOKEN"):
-        monkeypatch.delenv(key, raising=False)
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    for mod in ("app", "ath"):
-        sys.modules.pop(mod, None)
-    try:
-        return importlib.import_module("app")
-    finally:
-        for mod in ("app", "ath"):
-            sys.modules.pop(mod, None)
-
-
-def first_product(client, **kw):
-    return client.get("/api/products", **kw).get_json()[0]
+def first_product(client):
+    return client.get("/api/products").get_json()[0]
 
 
 # -------------------------------------------------------------------- Roles
-@pytest.fixture
-def roles_client(tmp_path, monkeypatch):
-    m = load_app(tmp_path, monkeypatch, POS_USERS="ana:c1:dueno,luis:c2:cajero,beto:c3")
-    return m.app.test_client()
-
-
-OWNER, CASHIER = ("ana", "c1"), ("luis", "c2")
-
-
-def test_cashier_can_sell_but_not_manage(roles_client):
-    c = roles_client
-    pid = first_product(c, auth=CASHIER)["id"]
-    sale = c.post("/api/sales", json={"items": [{"product_id": pid, "quantity": 1}]}, auth=CASHIER).get_json()
-    assert c.get(f"/recibo/{sale['id']}", auth=CASHIER).status_code == 200
-    assert c.get("/api/config", auth=CASHIER).get_json()["role"] == "cajero"
+def test_cashier_can_sell_but_not_manage(client, cashier):
+    pid = first_product(cashier)["id"]
+    sale = cashier.post("/api/sales", json={"items": [{"product_id": pid, "quantity": 1}]}).get_json()
+    assert cashier.get(f"/recibo/{sale['id']}").status_code == 200
+    assert cashier.get("/api/config").get_json()["role"] == "cajero"
     forbidden = [
         ("post", "/api/products", {"name": "x", "price": 1}),
         ("put", f"/api/products/{pid}", {"price": 0.01}),
@@ -52,27 +25,22 @@ def test_cashier_can_sell_but_not_manage(roles_client):
         ("get", "/api/reports/sales.csv", None),
         ("get", "/api/audit", None),
         ("get", "/api/backup", None),
+        ("get", "/api/negocio", None),
+        ("put", "/api/negocio", {"nombre": "x"}),
+        ("get", "/api/usuarios", None),
+        ("post", "/api/usuarios", {"username": "x", "password": "y" * 9}),
     ]
     for method, url, body in forbidden:
-        r = getattr(c, method)(url, json=body, auth=CASHIER) if body is not None else getattr(c, method)(url, auth=CASHIER)
-        assert r.status_code == 403, url
-        r = getattr(c, method)(url, json=body, auth=OWNER) if body is not None else getattr(c, method)(url, auth=OWNER)
-        assert r.status_code < 300, url
+        kw = {"json": body} if body is not None else {}
+        assert getattr(cashier, method)(url, **kw).status_code == 403, url
+        assert getattr(client, method)(url, **kw).status_code < 300, url
 
 
-def test_user_without_role_is_owner(roles_client):
-    assert roles_client.get("/api/config", auth=("beto", "c3")).get_json()["role"] == "dueno"
-
-
-def test_unknown_role(tmp_path, monkeypatch):
-    with pytest.raises(RuntimeError, match="Rol desconocido"):
-        load_app(tmp_path, monkeypatch, POS_USERS="ana:c1:jefe")
-
-
-def test_service_worker_and_manifest_without_login(roles_client):
-    r = roles_client.get("/sw.js")
+def test_service_worker_and_manifest_without_login(app_module):
+    c = app_module.app.test_client()
+    r = c.get("/sw.js")
     assert r.status_code == 200 and r.headers["Service-Worker-Allowed"] == "/"
-    assert roles_client.get("/manifest.webmanifest").status_code == 200
+    assert c.get("/manifest.webmanifest").status_code == 200
 
 
 # --------------------------------------------------------------- Sin conexión
@@ -146,11 +114,12 @@ class FakeATH:
 
 
 @pytest.fixture
-def ath_app(tmp_path, monkeypatch):
-    m = load_app(tmp_path, monkeypatch, ATH_PUBLIC_TOKEN="pub", ATH_PRIVATE_TOKEN="priv")
+def ath_app(app_module, client, monkeypatch):
+    r = client.put("/api/negocio", json={"ath_public_token": "pub", "ath_private_token": "priv"})
+    assert r.get_json()["ath_configurado"] is True
     fake = FakeATH()
-    monkeypatch.setattr(m.ath, "request", fake)
-    return m, m.app.test_client(), fake
+    monkeypatch.setattr(app_module.ath, "request", fake)
+    return app_module, client, fake
 
 
 def test_ath_full_payment_flow(ath_app):
@@ -231,17 +200,6 @@ def test_simulated_ath_still_works_without_token(client, products):
 
 
 # ------------------------------------------------------------------- Nombre
-def test_legacy_database_is_renamed(tmp_path, monkeypatch):
-    m = load_app(tmp_path, monkeypatch)
-    c = m.app.test_client()
-    c.post("/api/products", json={"name": "Dato viejo", "price": 1})
-    (tmp_path / "kaja.db").rename(tmp_path / "negocito.db")
-    m2 = load_app(tmp_path, monkeypatch)
-    assert (tmp_path / "kaja.db").exists() and not (tmp_path / "negocito.db").exists()
-    names = [p["name"] for p in m2.app.test_client().get("/api/products").get_json()]
-    assert "Dato viejo" in names
-
-
 def test_page_says_kaja(client):
     html = client.get("/").get_data(as_text=True)
     assert "Kaja" in html and "Negocito" not in html

@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Consola — Kaja</title>
+<link rel="icon" href="{{ url_for('static', filename='icon.svg') }}" type="image/svg+xml" />
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">🧾 Kaja · Consola</div>
+    <div class="user-box">
+      <span id="current-user" class="current-user"></span>
+      <button id="logout-btn" class="btn btn-ghost btn-small" type="button">Salir</button>
+    </div>
+  </header>
+  <div id="error-banner" class="error-banner" role="alert" hidden></div>
+  <main>
+    <div class="card">
+      <h2>Negocios</h2>
+      <p class="muted">Totales de los últimos 30 días. El detalle de las ventas es de cada negocio.</p>
+      <table class="table" id="negocios-table">
+        <thead><tr><th>#</th><th>Negocio</th><th>Plan</th><th>Estado</th><th>Usuarios</th><th>Ventas 30d</th><th>Total 30d</th><th>Última venta</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Negocio nuevo</h2>
+      <form id="nuevo-form" class="inline-form">
+        <input type="text" name="nombre" placeholder="Nombre del negocio" maxlength="120" required />
+        <input type="text" name="dueno" placeholder="Usuario del dueño" maxlength="40" required />
+        <input type="password" name="clave" placeholder="Clave del dueño (mín. 8)" minlength="8" required autocomplete="new-password" />
+        <select name="plan"><option value="basico">Básico</option><option value="pro">Pro</option></select>
+        <label class="muted"><input type="checkbox" name="ejemplo" /> Productos de ejemplo</label>
+        <button type="submit" class="btn btn-primary">Crear</button>
+      </form>
+    </div>
+  </main>
+  <script src="{{ url_for('static', filename='consola.js') }}"></script>
+</body>
+</html>

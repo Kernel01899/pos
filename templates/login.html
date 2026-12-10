@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Entrar — Kaja</title>
+<meta name="theme-color" content="#0f9d58" />
+<link rel="icon" href="{{ url_for('static', filename='icon.svg') }}" type="image/svg+xml" />
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <main class="login-page">
+    <form id="login-form" class="card login-card stack-form" autocomplete="on">
+      <div class="brand">🧾 Kaja</div>
+      <label>Usuario <input type="text" name="username" autocomplete="username" autocapitalize="none" required autofocus /></label>
+      <label>Clave <input type="password" name="password" autocomplete="current-password" required /></label>
+      <label id="code-row" hidden>Código de 6 dígitos
+        <input type="text" name="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" />
+      </label>
+      <div id="login-error" class="error-banner" role="alert" hidden></div>
+      <button type="submit" class="btn btn-primary">Entrar</button>
+    </form>
+  </main>
+  <script src="{{ url_for('static', filename='login.js') }}"></script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 // Service worker de Kaja: guarda la app para que abra sin conexión.
 // Las ventas hechas sin conexión las maneja app.js (se guardan en el navegador).
-const CACHE = "kaja-v1";
+const CACHE = "kaja-v2";
 const SHELL = ["/", "/static/style.css", "/static/app.js", "/static/icon.svg", "/manifest.webmanifest"];
 // GET que se guardan para usarlos sin conexión (siempre se intenta la red primero).
 const CACHEABLE = new Set([...SHELL, "/api/products", "/api/config"]);
