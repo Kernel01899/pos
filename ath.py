@@ -13,7 +13,8 @@ Flujo para cobrar en caja:
   - cancel_payment(): cancela un cobro que aún no se completó.
   - refund(): devuelve un pago completado (requiere el token privado).
 
-Si ATH_PUBLIC_TOKEN no está definido, la app usa el modo simulado.
+Cada negocio guarda sus tokens en Admin → Métodos de pago. Sin token
+público, la app usa el modo simulado.
 """
 import json
 import os
@@ -21,8 +22,6 @@ import urllib.error
 import urllib.request
 
 BASE_URL = os.environ.get("ATH_BASE_URL", "https://payments.athmovil.com/api/business-transaction/ecommerce")
-PUBLIC_TOKEN = os.environ.get("ATH_PUBLIC_TOKEN", "")
-PRIVATE_TOKEN = os.environ.get("ATH_PRIVATE_TOKEN", "")
 TIMEOUT_SECONDS = 15
 # Tiempo que el cliente tiene para aceptar el cobro en su teléfono (120–600).
 PAYMENT_TIMEOUT = int(os.environ.get("ATH_PAYMENT_TIMEOUT", 300))
@@ -33,10 +32,6 @@ MAX_TOTAL = 1500.00
 
 class ATHError(Exception):
     pass
-
-
-def enabled() -> bool:
-    return bool(PUBLIC_TOKEN)
 
 
 def request(path, payload=None, bearer=None):
@@ -70,56 +65,63 @@ def _money(cents):
     return f"{cents / 100:.2f}"
 
 
-def create_payment(*, phone, total_cents, subtotal_cents, tax_cents, items, metadata1, metadata2=""):
-    return request(
-        "/payment",
-        {
-            "env": "production",
-            "publicToken": PUBLIC_TOKEN,
-            "timeout": str(PAYMENT_TIMEOUT),
-            "total": _money(total_cents),
-            "subtotal": _money(subtotal_cents),
-            "tax": _money(tax_cents),
-            "metadata1": metadata1[:40],
-            "metadata2": metadata2[:40],
-            "items": [
-                {
-                    "name": it["product_name"][:40],
-                    "description": it["product_name"][:40],
-                    "quantity": str(it["quantity"]),
-                    "price": f"{it['unit_price']:.2f}",
-                    "tax": None,
-                    "metadata": None,
-                }
-                for it in items
-            ],
-            "phoneNumber": phone,
-        },
-    )
+class Cuenta:
+    """La cuenta ATH Business de un negocio (cada negocio tiene sus tokens)."""
 
+    def __init__(self, public_token="", private_token=""):
+        self.public_token = public_token or ""
+        self.private_token = private_token or ""
 
-def find_payment(ecommerce_id):
-    return request("/business/findPayment", {"ecommerceId": ecommerce_id, "publicToken": PUBLIC_TOKEN})
+    @property
+    def enabled(self) -> bool:
+        return bool(self.public_token)
 
+    def create_payment(self, *, phone, total_cents, subtotal_cents, tax_cents, items, metadata1, metadata2=""):
+        return request(
+            "/payment",
+            {
+                "env": "production",
+                "publicToken": self.public_token,
+                "timeout": str(PAYMENT_TIMEOUT),
+                "total": _money(total_cents),
+                "subtotal": _money(subtotal_cents),
+                "tax": _money(tax_cents),
+                "metadata1": metadata1[:40],
+                "metadata2": metadata2[:40],
+                "items": [
+                    {
+                        "name": it["product_name"][:40],
+                        "description": it["product_name"][:40],
+                        "quantity": str(it["quantity"]),
+                        "price": f"{it['unit_price']:.2f}",
+                        "tax": None,
+                        "metadata": None,
+                    }
+                    for it in items
+                ],
+                "phoneNumber": phone,
+            },
+        )
 
-def authorize(auth_token):
-    return request("/authorization", None, bearer=auth_token)
+    def find_payment(self, ecommerce_id):
+        return request("/business/findPayment", {"ecommerceId": ecommerce_id, "publicToken": self.public_token})
 
+    def authorize(self, auth_token):
+        return request("/authorization", None, bearer=auth_token)
 
-def cancel_payment(ecommerce_id):
-    return request("/business/cancel", {"ecommerceId": ecommerce_id, "publicToken": PUBLIC_TOKEN})
+    def cancel_payment(self, ecommerce_id):
+        return request("/business/cancel", {"ecommerceId": ecommerce_id, "publicToken": self.public_token})
 
-
-def refund(reference_number, amount, message):
-    if not PRIVATE_TOKEN:
-        raise ATHError("Falta ATH_PRIVATE_TOKEN para hacer devoluciones")
-    return request(
-        "/refund",
-        {
-            "publicToken": PUBLIC_TOKEN,
-            "privateToken": PRIVATE_TOKEN,
-            "referenceNumber": reference_number,
-            "amount": f"{amount:.2f}",
-            "message": message[:50],
-        },
-    )
+    def refund(self, reference_number, amount, message):
+        if not self.private_token:
+            raise ATHError("Falta el token privado de ATH Móvil para hacer devoluciones")
+        return request(
+            "/refund",
+            {
+                "publicToken": self.public_token,
+                "privateToken": self.private_token,
+                "referenceNumber": reference_number,
+                "amount": f"{amount:.2f}",
+                "message": message[:50],
+            },
+        )

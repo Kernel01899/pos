@@ -8,11 +8,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# La base de datos SQLite vive en /app/data para poder montarla como volumen
-# y que los datos sobrevivan a un `docker compose down` / rebuild.
+# Los datos viven en PostgreSQL (servicio db). /app/data queda para importar
+# el kaja.db de la versión anterior.
 # La app corre con un usuario sin privilegios, dueño solo de /app/data.
-ENV DB_DIR=/app/data \
-    REQUIRE_AUTH=1
+ENV DB_DIR=/app/data
 RUN useradd --system --uid 10001 --no-create-home kaja \
     && mkdir -p /app/data \
     && chown kaja:kaja /app/data

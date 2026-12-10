@@ -16,8 +16,12 @@
       <button class="tab-btn active" data-tab="vender">Vender</button>
       <button class="tab-btn" data-tab="inventario" data-owner-only>Inventario</button>
       <button class="tab-btn" data-tab="reportes" data-owner-only>Reportes</button>
+      <button class="tab-btn" data-tab="admin" data-owner-only>Admin</button>
     </nav>
-    <div id="current-user" class="current-user"></div>
+    <div class="user-box">
+      <span id="current-user" class="current-user"></span>
+      <button id="logout-btn" class="btn btn-ghost btn-small" type="button">Salir</button>
+    </div>
   </header>
 
   <div id="offline-banner" class="offline-banner" role="status" hidden></div>
@@ -138,6 +142,56 @@
       <div class="card">
         <h2>Actividad</h2>
         <ul id="audit-list" class="simple-list audit-list"></ul>
+      </div>
+    </section>
+
+    <!-- ================= ADMIN ================= -->
+    <section id="tab-admin" class="tab-panel" data-owner-only>
+      <div class="card">
+        <h2>Negocio</h2>
+        <form id="negocio-form" class="stack-form">
+          <label>Nombre (sale en el recibo) <input type="text" name="nombre" maxlength="120" required /></label>
+          <label>Dirección <input type="text" name="direccion" maxlength="200" /></label>
+          <label>Núm. de Registro de Comerciante <input type="text" name="registro_comerciante" maxlength="40" /></label>
+          <p id="ath-status" class="muted"></p>
+          <label>ATH Business: token público <input type="password" name="ath_public_token" autocomplete="off" placeholder="Déjalo vacío para no cambiarlo" /></label>
+          <label>ATH Business: token privado (para devoluciones) <input type="password" name="ath_private_token" autocomplete="off" placeholder="Déjalo vacío para no cambiarlo" /></label>
+          <button type="submit" class="btn btn-primary">Guardar</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2>Usuarios</h2>
+        <table class="table" id="users-table">
+          <thead><tr><th>Usuario</th><th>Rol</th><th>Estado</th><th>2FA</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <form id="user-form" class="inline-form">
+          <input type="text" name="username" placeholder="Usuario nuevo" maxlength="40" required />
+          <input type="password" name="password" placeholder="Clave (mín. 8)" minlength="8" required autocomplete="new-password" />
+          <select name="role"><option value="cajero">Cajero</option><option value="dueno">Dueño</option></select>
+          <button type="submit" class="btn btn-primary">Agregar</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2>Mi cuenta</h2>
+        <form id="password-form" class="inline-form">
+          <input type="password" name="current" placeholder="Clave actual" required autocomplete="current-password" />
+          <input type="password" name="new" placeholder="Clave nueva (mín. 8)" minlength="8" required autocomplete="new-password" />
+          <button type="submit" class="btn btn-ghost">Cambiar clave</button>
+        </form>
+        <h3>Verificación en dos pasos</h3>
+        <p id="twofa-status" class="muted"></p>
+        <button id="twofa-start" class="btn btn-ghost btn-small" type="button">Activar</button>
+        <div id="twofa-setup" hidden>
+          <p class="muted">En tu app de autenticación (Google Authenticator, 1Password…) agrega una cuenta con este código y escribe el número de 6 dígitos que te da:</p>
+          <p><code id="twofa-secret"></code></p>
+          <form id="twofa-form" class="inline-form">
+            <input type="text" name="code" inputmode="numeric" maxlength="6" placeholder="123456" required autocomplete="one-time-code" />
+            <button type="submit" class="btn btn-primary">Confirmar</button>
+          </form>
+        </div>
       </div>
     </section>
   </main>

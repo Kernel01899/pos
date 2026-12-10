@@ -23,10 +23,20 @@ con él.
   separado.
 - **Anular ventas**: con motivo obligatorio; la venta queda en el historial
   marcada como anulada, devuelve el stock y no cuenta en los reportes.
-- **Usuarios y roles**: varios usuarios con contraseña. El **dueño** puede
-  todo; el **cajero** solo vende y ve recibos (no ve Inventario ni Reportes,
-  no edita precios ni anula). Cada venta y cambio queda registrado con el
-  usuario que lo hizo.
+- **Varios negocios en una sola instalación**: cada negocio solo ve sus
+  datos. PostgreSQL lo garantiza con Row-Level Security, así que ni un error
+  en una consulta deja ver datos de otro negocio.
+- **Login real**: usuarios guardados en la base de datos con claves cifradas
+  (argon2), sesión que dura `SESSION_HOURS`, botón Salir y verificación en
+  dos pasos (código del teléfono) opcional. Tras 10 intentos fallidos en 15
+  minutos se bloquea esa IP y ese usuario.
+- **Usuarios y roles**: el **dueño** puede todo y maneja sus usuarios en
+  Admin; el **cajero** solo vende y ve recibos (no ve Inventario, Reportes ni
+  Admin). Desactivar a alguien o cambiarle la clave cierra sus sesiones
+  abiertas. Cada venta y cambio queda registrado con el usuario que lo hizo.
+- **Consola del creador** (`/consola`): crear negocios con su dueño,
+  suspenderlos o reactivarlos, y ver totales de 30 días. El creador no ve las
+  ventas una por una ni entra a los datos de los negocios.
 - **Sin conexión (apagones)**: si se cae la red, las ventas en **efectivo**
   se guardan en el navegador y se envían solas al volver la conexión (sin
   duplicarse, con su hora original). Con HTTPS, la app además abre sin
@@ -34,22 +44,19 @@ con él.
 - **ATH Móvil real** (opcional): con los tokens de ATH Business, el cobro le
   llega al teléfono del cliente, la caja espera su aprobación y registra la
   venta. Anular una venta pagada con ATH devuelve el dinero.
-- **Backups**: copia diaria automática (servicio `backup` en Docker) y botón
-  "Descargar backup" en Reportes.
+- **Backups**: copia diaria de todos los negocios (servicio `backup` en
+  Docker, con `pg_dump`) y botón "Descargar backup" en Reportes para que cada
+  dueño baje sus propios datos (JSON).
 
 ## ATH Móvil
 
 Sin configurar, el cobro con ATH Móvil es **simulado** (referencia
 `ATH-SIM-XXXXXXXX`), útil para probar.
 
-Para cobrar de verdad necesitas una cuenta de **ATH Business**. En su app,
-en Configuración → Integración, están el token público y el privado. Ponlos
-en `.env`:
-
-```bash
-ATH_PUBLIC_TOKEN=...
-ATH_PRIVATE_TOKEN=...   # necesario para devolver dinero al anular
-```
+Para cobrar de verdad cada negocio necesita su cuenta de **ATH Business**.
+En su app, en Configuración → Integración, están el token público y el
+privado (el privado hace falta para devolver dinero al anular). El dueño los
+pone en **Admin → Negocio**; se guardan cifrados con `SECRET_KEY`.
 
 Flujo en caja: eliges ATH Móvil, escribes el teléfono del cliente y pulsas
 Cobrar. Al cliente le llega la solicitud en ATH Móvil; cuando la acepta, la
@@ -74,84 +81,78 @@ Esto no es asesoría legal ni contributiva; confírmalo con un CPA.
   negocios con el Certificado de Negocio Autorizado (DA 19-03), que exige
   terminal fiscal aunque vendan menos de $125,000. Configura la tasa en cada
   producto (11.5% normal, 7% con certificado, 0% exento).
-- **Recibo**: llena `BUSINESS_NAME`, `BUSINESS_ADDRESS` y `MERCHANT_ID`
-  (número de Registro de Comerciante) para que salgan en el recibo.
+- **Recibo**: el dueño llena el nombre, la dirección y el número de Registro
+  de Comerciante en Admin → Negocio para que salgan en el recibo.
 - **Registros**: nunca se borran ventas (solo se anulan con motivo). Guarda
   los backups y los CSV fuera del servidor por los años que te indique tu CPA.
 
-## Cómo correrlo
-
-### Opción A — directo con Python (para probar rápido)
+## Cómo correrlo en tu servidor (Docker)
 
 ```bash
 cd pos
-pip install -r requirements.txt
-python app.py
-```
-
-Abre `http://localhost:5055` en el navegador. Por seguridad, en este modo
-solo escucha en tu máquina y sin debugger; usa `HOST=0.0.0.0` para abrirlo
-en la red local y `FLASK_DEBUG=1` para el modo debug. Ya trae 4 productos de
-ejemplo cargados para que puedas probar el flujo de inmediato.
-
-### Opción B — Docker (recomendado para tu servidor)
-
-```bash
-cd pos
-cp .env.example .env   # y edita usuarios, claves y datos del negocio
+cp .env.example .env
+# Llena SECRET_KEY, POSTGRES_PASSWORD y KAJA_DB_PASSWORD. Genera cada una con:
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 docker compose up -d --build
 ```
 
-Esto construye la imagen, corre la app con `gunicorn` (no el servidor de
-desarrollo de Flask) y guarda `kaja.db` en un volumen de Docker
-(`negocito_data`, nombre de antes del cambio de nombre; no lo cambies) para que los datos sobrevivan a un `docker compose down`
-o a un rebuild. Abre `http://TU_SERVIDOR:5055`.
+Esto levanta tres servicios:
+
+- `db`: PostgreSQL 16 (volumen `kaja_pg`, sin puerto abierto hacia fuera).
+  La primera vez crea el rol `kaja_app`, que no es superusuario: así
+  PostgreSQL le aplica el aislamiento entre negocios.
+- `kaja`: la app con gunicorn en el puerto 5055. Crea o actualiza las tablas
+  sola al arrancar.
+- `backup`: copia diaria de la base de datos completa en el volumen
+  `kaja_backups` (las últimas `BACKUP_KEEP`).
+
+### Primeros pasos
+
+```bash
+# 1. Tu cuenta de creador. Pide la clave y te da el código para el 2FA (obligatorio).
+docker compose exec kaja python manage.py crear-creador TU_USUARIO
+
+# 2. Un negocio con su dueño (o créalo desde /consola).
+docker compose exec kaja python manage.py crear-negocio "Colmado Ana" --dueno ana
+```
+
+Entra en `http://TU_SERVIDOR:5055/login`. El creador va a `/consola`; el
+dueño entra a la caja y en **Admin** agrega a sus cajeros, llena los datos
+del recibo y pone sus tokens de ATH Móvil.
+
+Otros comandos: `manage.py negocios` (lista), `manage.py crear-usuario
+NEGOCIO_ID USUARIO --rol cajero`. Las claves se piden por teclado.
+
+### Si ya usabas la versión anterior (un solo negocio, `kaja.db`)
+
+Los datos de antes siguen en el volumen `negocito_data`. Agrega a tu `.env`
+viejo (el que tenía `POS_USERS`) las tres claves nuevas: `SECRET_KEY`,
+`POSTGRES_PASSWORD` y `KAJA_DB_PASSWORD`. Luego impórtalos a un negocio
+nuevo (si tu archivo todavía se llama `negocito.db`, usa ese nombre):
+
+```bash
+docker compose up -d --build --remove-orphans
+docker compose exec kaja python manage.py importar-sqlite /app/data/kaja.db --negocio "Mi Negocio"
+```
+
+Pasa productos, ventas, anulaciones y actividad, y crea los usuarios de
+`POS_USERS`/`POS_USER` con sus mismas claves (cámbialas luego en Admin). Los
+números de recibo cambian; el historial queda completo. Después puedes
+quitar `POS_USERS`, `BUSINESS_*`, `MERCHANT_ID` y `ATH_*` del `.env`.
 
 Comandos útiles:
 
 ```bash
 docker compose logs -f        # ver logs en vivo
-docker compose down           # detener (los datos persisten en el volumen)
+docker compose down           # detener (los datos persisten en los volúmenes)
 docker compose up -d --build  # reconstruir tras cambios en el código
 ```
 
-Si prefieres Docker sin compose:
-
-```bash
-docker build -t kaja .
-docker run -d -p 5055:5055 -v negocito_data:/app/data --env-file .env --name kaja kaja
-```
-
-**Si ya tenías la versión "Negocito POS" corriendo**: el servicio ahora se
-llama `kaja`, así que actualiza con `docker compose up -d --build --remove-orphans`
-(los datos se conservan: el volumen es el mismo y `negocito.db` se renombra
-sola a `kaja.db`).
-
-**Si ya tenías el contenedor corriendo** con una versión anterior: la imagen
-ahora corre con un usuario sin privilegios (uid 10001), así que una sola vez
-hay que darle el volumen existente:
-
-```bash
-docker compose run --rm -u root kaja chown -R 10001:10001 /app/data
-```
-
-### Usuarios y contraseña
-
-En Docker la app **no arranca sin contraseña**. Define en `.env` uno o varios
-usuarios con su rol (`dueno` o `cajero`; sin rol = dueño):
-
-```bash
-POS_USERS=ana:una-clave-larga:dueno,cajero1:otra-clave-larga:cajero
-```
-
-Tras 10 intentos fallidos en 15 minutos, esa IP queda bloqueada 15 minutos.
-Con `python app.py` (solo en tu máquina) la contraseña es opcional.
-
 ### HTTPS
 
-La contraseña viaja en cada petición, así que fuera de tu red local usa
-HTTPS. Lo más fácil es [Caddy](https://caddyserver.com/) en el mismo
-servidor, con `POS_BIND=127.0.0.1` y `TRUST_PROXY=1` en `.env`, y este
+Fuera de tu red local usa HTTPS. Lo más fácil es
+[Caddy](https://caddyserver.com/) en el mismo servidor, con
+`POS_BIND=127.0.0.1`, `TRUST_PROXY=1` y `COOKIE_SECURE=1` en `.env`, y este
 `Caddyfile`:
 
 ```
@@ -162,47 +163,49 @@ caja.tudominio.com {
 
 ### Backups
 
-El servicio `backup` guarda una copia diaria en `/app/data/backups` (las
-últimas 30). Para una copia ahora o para sacarla del servidor:
+El servicio `backup` guarda una copia diaria de todos los negocios en el
+volumen `kaja_backups`. Para sacarlas del servidor y para restaurar:
 
 ```bash
-docker compose exec kaja python backup.py
-docker compose cp kaja:/app/data/backups ./backups
+docker compose cp backup:/backups ./backups
+docker compose exec -T db pg_restore -U postgres --clean --if-exists -d kaja < backups/kaja-AAAAMMDD-HHMMSS.dump
 ```
 
-También puedes bajar una copia desde Reportes → "Descargar backup".
+Cada dueño también puede bajar sus datos desde Reportes → "Descargar backup".
 
 ### Variables de entorno
 
 | Variable | Default | Para qué |
 | --- | --- | --- |
-| `DB_DIR` | carpeta del código | Dónde vive `kaja.db` |
+| `SECRET_KEY` | — (obligatoria) | Firma las sesiones y cifra los tokens de ATH |
+| `POSTGRES_PASSWORD`, `KAJA_DB_PASSWORD` | — (obligatorias) | Claves de PostgreSQL |
+| `DATABASE_URL` | la pone compose | Conexión de la app a PostgreSQL |
+| `COOKIE_SECURE` | `0` | `1` cuando hay HTTPS |
+| `SESSION_HOURS` | `12` | Duración de la sesión |
 | `APP_TZ` | `America/Puerto_Rico` | Zona horaria de los reportes |
-| `POS_USERS` | vacía | Usuarios: `ana:clave:dueno,luis:clave2:cajero` |
-| `ATH_PUBLIC_TOKEN`, `ATH_PRIVATE_TOKEN` | vacías | Cobro real con ATH Móvil |
-| `POS_USER` / `POS_PASSWORD` | vacías | Un solo usuario (alternativa) |
-| `REQUIRE_AUTH` | `1` en Docker | No arrancar sin contraseña |
 | `TRUST_PROXY` | `0` | `1` detrás de Caddy/Nginx |
 | `POS_BIND` | `0.0.0.0` | Interfaz donde Docker publica el puerto |
-| `BUSINESS_NAME`, `BUSINESS_ADDRESS`, `MERCHANT_ID` | — | Datos del recibo |
 | `BACKUP_KEEP`, `BACKUP_INTERVAL_HOURS` | `30`, `24` | Backups automáticos |
-| `HOST`, `PORT`, `FLASK_DEBUG` | `127.0.0.1`, `5055`, apagado | Solo para `python app.py` |
 
 ## Tests
 
+Las pruebas necesitan un PostgreSQL (cada prueba crea y borra su propia base
+de datos). `TEST_ADMIN_DATABASE_URL` apunta a un superusuario:
+
 ```bash
+docker run -d --name kaja-test-pg -e POSTGRES_HOST_AUTH_METHOD=trust -p 5433:5432 postgres:16-alpine
 pip install -r requirements-dev.txt
-pytest
+TEST_ADMIN_DATABASE_URL=postgresql://postgres@127.0.0.1:5433/postgres pytest
 ```
 
-**Antes de exponerlo a internet real**: usa HTTPS (ver arriba) y claves
-largas y distintas para cada usuario.
+**Antes de exponerlo a internet real**: usa HTTPS (ver arriba), activa la
+verificación en dos pasos para los dueños y usa claves largas.
 
 ## Stack
 
-- Backend: Flask + SQLite (archivo `kaja.db`; una `negocito.db` vieja se
-  renombra sola; en Docker vive en el
-  volumen `/app/data`, configurable con la variable `DB_DIR`)
+- Backend: Flask + PostgreSQL 16 (psycopg 3) con Row-Level Security por
+  negocio (`schema.sql`, `db.py`)
+- Cuentas: argon2 para claves, TOTP para 2FA, sesiones firmadas (`cuentas.py`)
 - Servidor de producción: gunicorn (2 workers)
 - Frontend: HTML/CSS/JS vanilla, sin build step, mobile-first
 - Sin dependencias externas de pago (todo corre localmente)
@@ -211,6 +214,7 @@ largas y distintas para cada usuario.
 
 1. Probar ATH Móvil con una cuenta real de ATH Business.
 2. Cobro con tarjeta integrado (hoy "Tarjeta" solo registra el método).
-3. Multi-negocio (hoy es de un solo negocio).
+3. Vincular tablets por código (hoy cada caja entra con usuario y clave) y
+   facturación de planes en la Consola.
 4. Certificación como terminal fiscal o integración con un procesador
    certificado por Hacienda.

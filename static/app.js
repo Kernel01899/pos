@@ -17,6 +17,7 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
     document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
     if (btn.dataset.tab === "inventario") loadInventoryTable().catch(showError);
     if (btn.dataset.tab === "reportes") loadReports().catch(showError);
+    if (btn.dataset.tab === "admin") loadAdmin().catch(showError);
   });
 });
 
@@ -59,6 +60,10 @@ async function api(path, opts = {}) {
   }
   setOnline(true);
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    // La sesión venció o se cerró desde Admin: volver a entrar.
+    window.location.href = "/login";
+  }
   if (!res.ok) {
     const err = new Error(data.error || `Error del servidor (${res.status})`);
     err.status = res.status;
@@ -110,11 +115,13 @@ async function syncPending() {
   try {
     for (const sale of readPending()) {
       if (sale.error) continue;
+      // Una venta guardada por otro negocio en este mismo equipo no se manda aquí.
+      if (sale.negocio_id && sale.negocio_id !== state.config.negocio_id) continue;
       try {
         await api("/api/sales/offline", { method: "POST", body: JSON.stringify(sale) });
         writePending(readPending().filter((p) => p.client_id !== sale.client_id));
       } catch (err) {
-        if (err.offline) break; // seguimos sin conexión: se reintenta luego
+        if (err.offline || err.status === 401) break; // se reintenta luego
         // El servidor la rechazó: se queda marcada para que el dueño la vea.
         writePending(readPending().map((p) => (p.client_id === sale.client_id ? { ...p, error: err.message } : p)));
       }
@@ -132,6 +139,7 @@ function saveOfflineSale(items) {
   const totals = cartTotals();
   const sale = {
     client_id: uuid(),
+    negocio_id: state.config.negocio_id,
     created_at: new Date().toISOString(),
     payment_method: "efectivo",
     items,
@@ -566,7 +574,7 @@ loadProducts().catch(showError);
 function applyConfig(cfg) {
   state.config = cfg;
   const roleLabel = cfg.role === "cajero" ? "cajero" : "dueño";
-  document.getElementById("current-user").textContent = cfg.user !== "local" ? `${cfg.user} (${roleLabel})` : "";
+  document.getElementById("current-user").textContent = `${cfg.user} (${roleLabel})`;
   // El cajero solo vende: se esconden Inventario y Reportes.
   document.querySelectorAll("[data-owner-only]").forEach((el) => (el.hidden = cfg.role !== "dueno"));
   document.getElementById("ath-sim-label").hidden = cfg.ath_enabled;
@@ -581,8 +589,12 @@ document.querySelectorAll('input[name="payment"]').forEach((r) => r.addEventList
 
 api("/api/config")
   .then((cfg) => {
+    const previous = JSON.parse(localStorage.getItem("kaja_config") || "{}");
+    // Otro negocio entró en este equipo: los productos guardados no son suyos.
+    if (previous.negocio_id && previous.negocio_id !== cfg.negocio_id) localStorage.removeItem(PRODUCTS_KEY);
     localStorage.setItem("kaja_config", JSON.stringify(cfg));
     applyConfig(cfg);
+    syncPending();
   })
   .catch((err) => {
     const cached = localStorage.getItem("kaja_config");
@@ -590,5 +602,125 @@ api("/api/config")
     else showError(err);
   });
 
+document.getElementById("logout-btn").addEventListener("click", async () => {
+  if (readPending().some((p) => !p.error) && !confirm("Hay ventas sin enviar. Se enviarán cuando vuelvas a entrar. ¿Salir?")) return;
+  await api("/api/logout", { method: "POST", body: "{}" }).catch(() => {});
+  window.location.href = "/login";
+});
+
 renderConnection();
-syncPending();
+
+// ------------------------------------------------------------------ Admin
+async function loadAdmin() {
+  const [negocio, usuarios, me] = await Promise.all([api("/api/negocio"), api("/api/usuarios"), api("/api/me")]);
+  const f = document.getElementById("negocio-form");
+  f.nombre.value = negocio.nombre;
+  f.direccion.value = negocio.direccion;
+  f.registro_comerciante.value = negocio.registro_comerciante;
+  f.ath_public_token.value = "";
+  f.ath_private_token.value = "";
+  document.getElementById("ath-status").textContent = negocio.ath_configurado
+    ? `ATH Móvil conectado${negocio.ath_devoluciones ? " (con devoluciones)" : " (sin token privado: no puede devolver)"}`
+    : "ATH Móvil en modo simulado: pon los tokens de ATH Business para cobrar de verdad.";
+
+  const tbody = document.querySelector("#users-table tbody");
+  tbody.innerHTML = "";
+  usuarios.forEach((u) => {
+    const tr = document.createElement("tr");
+    const isMe = u.username === me.username;
+    tr.innerHTML = `<td>${esc(u.username)}${isMe ? " (tú)" : ""}</td>
+      <td>${u.role === "dueno" ? "Dueño" : "Cajero"}</td>
+      <td>${u.active ? "Activo" : "Desactivado"}</td>
+      <td>${u.has_2fa ? "Sí" : "No"}</td>
+      <td>${isMe ? "" : `<button class="btn btn-ghost btn-small" data-act="toggle">${u.active ? "Desactivar" : "Activar"}</button>
+        <button class="btn btn-ghost btn-small" data-act="password">Nueva clave</button>`}</td>`;
+    tr.querySelectorAll("button").forEach((b) =>
+      b.addEventListener("click", async () => {
+        let body;
+        if (b.dataset.act === "toggle") body = { active: !u.active };
+        else {
+          const password = prompt(`Clave nueva para ${u.username} (mín. 8 caracteres):`);
+          if (!password) return;
+          body = { password };
+        }
+        try {
+          await api(`/api/usuarios/${u.id}`, { method: "PUT", body: JSON.stringify(body) });
+          await loadAdmin();
+        } catch (err) {
+          showError(err);
+        }
+      })
+    );
+    tbody.appendChild(tr);
+  });
+
+  document.getElementById("twofa-status").textContent = me.has_2fa
+    ? "La verificación en dos pasos está activa."
+    : "Recomendado para el dueño: pide un código del teléfono al entrar.";
+  document.getElementById("twofa-start").hidden = me.has_2fa;
+}
+
+document.getElementById("negocio-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const body = { nombre: f.nombre.value, direccion: f.direccion.value, registro_comerciante: f.registro_comerciante.value };
+  // Los tokens solo se mandan si se escribió algo (no se muestran nunca).
+  if (f.ath_public_token.value.trim()) body.ath_public_token = f.ath_public_token.value;
+  if (f.ath_private_token.value.trim()) body.ath_private_token = f.ath_private_token.value;
+  try {
+    await api("/api/negocio", { method: "PUT", body: JSON.stringify(body) });
+    await loadAdmin();
+    const cfg = await api("/api/config");
+    applyConfig(cfg);
+  } catch (err) {
+    showError(err);
+  }
+});
+
+document.getElementById("user-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  try {
+    await api("/api/usuarios", {
+      method: "POST",
+      body: JSON.stringify({ username: f.username.value, password: f.password.value, role: f.role.value }),
+    });
+    f.reset();
+    await loadAdmin();
+  } catch (err) {
+    showError(err);
+  }
+});
+
+document.getElementById("password-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  try {
+    await api("/api/password", { method: "POST", body: JSON.stringify({ current: f.current.value, new: f.new.value }) });
+    f.reset();
+    alert("Clave cambiada.");
+  } catch (err) {
+    showError(err);
+  }
+});
+
+document.getElementById("twofa-start").addEventListener("click", async () => {
+  try {
+    const setup = await api("/api/2fa/setup", { method: "POST", body: "{}" });
+    document.getElementById("twofa-secret").textContent = setup.secret;
+    document.getElementById("twofa-setup").hidden = false;
+  } catch (err) {
+    showError(err);
+  }
+});
+
+document.getElementById("twofa-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/2fa/enable", { method: "POST", body: JSON.stringify({ code: e.target.code.value }) });
+    document.getElementById("twofa-setup").hidden = true;
+    await loadAdmin();
+  } catch (err) {
+    showError(err);
+  }
+});

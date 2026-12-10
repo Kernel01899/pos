@@ -1,35 +1,63 @@
+# Kaja en tu servidor: la app, PostgreSQL y las copias de seguridad.
+# Copia .env.example a .env y llénalo antes del primer `docker compose up -d --build`.
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: kaja
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Falta POSTGRES_PASSWORD en .env}
+      # La usa deploy/initdb para crear el rol de la app (solo la primera vez).
+      KAJA_DB_PASSWORD: ${KAJA_DB_PASSWORD:?Falta KAJA_DB_PASSWORD en .env}
+    volumes:
+      - kaja_pg:/var/lib/postgresql/data
+      - ./deploy/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d kaja"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    # Sin puerto publicado: solo la app llega a la base de datos.
+    restart: unless-stopped
+
   kaja:
     build: .
     ports:
       # Detrás de Caddy/Nginx en el mismo servidor, usa POS_BIND=127.0.0.1
       - "${POS_BIND:-0.0.0.0}:5055:5055"
-    volumes:
-      - negocito_data:/app/data
-    # Usuarios, datos del negocio, etc. Copia .env.example a .env y llénalo.
-    # La app no arranca sin contraseña.
     env_file: .env
     environment:
-      - DB_DIR=/app/data
+      DATABASE_URL: postgresql://kaja_app:${KAJA_DB_PASSWORD}@db:5432/kaja
+      DB_DIR: /app/data
+    volumes:
+      # Datos de la versión de antes (kaja.db), para importarlos con manage.py.
+      # Nombre histórico: NO lo cambies.
+      - negocito_data:/app/data
+    depends_on:
+      db:
+        condition: service_healthy
     restart: unless-stopped
 
-  # Copia de seguridad diaria de la base de datos en el mismo volumen
-  # (/app/data/backups). Sácalas del servidor de vez en cuando.
+  # Copia diaria de todos los negocios (pg_dump) en el volumen kaja_backups.
+  # Sácalas del servidor de vez en cuando.
   backup:
-    build: .
-    command: ["python", "backup.py", "--loop"]
-    volumes:
-      - negocito_data:/app/data
+    image: postgres:16-alpine
+    entrypoint: ["sh", "/backup.sh"]
     environment:
-      - DB_DIR=/app/data
-      - BACKUP_KEEP=${BACKUP_KEEP:-30}
-      - BACKUP_INTERVAL_HOURS=${BACKUP_INTERVAL_HOURS:-24}
-    healthcheck:
-      disable: true
-    restart: unless-stopped
+      PGHOST: db
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      BACKUP_KEEP: ${BACKUP_KEEP:-30}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+    volumes:
+      - ./deploy/backup.sh:/backup.sh:ro
+      - kaja_backups:/backups
     depends_on:
-      - kaja
+      db:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
-  # Nombre histórico: NO lo cambies, ahí están los datos de antes de llamarse Kaja.
+  kaja_pg:
+  kaja_backups:
   negocito_data:

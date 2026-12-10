@@ -180,3 +180,24 @@ main { max-width: 1000px; margin: 0 auto; padding: 16px; }
 .ath-phone-row input {
   width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 0.95rem;
 }
+
+/* --- Sesión y Admin --- */
+.user-box { display: flex; align-items: center; gap: 8px; }
+.stack-form { display: grid; gap: 10px; max-width: 520px; }
+.stack-form label { display: grid; gap: 4px; font-size: 0.85rem; color: var(--muted); }
+.stack-form input, .inline-form select {
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font: inherit; color: var(--text);
+}
+.stack-form .btn { width: auto; justify-self: start; }
+[hidden] { display: none !important; }
+
+/* --- Login --- */
+.login-page { min-height: 100vh; display: grid; place-items: center; padding: 16px; }
+.login-card { width: 100%; max-width: 360px; }
+.login-card .brand { font-size: 1.4rem; font-weight: 700; margin-bottom: 12px; }
+.login-card .btn { width: 100%; }
+
+/* --- Consola --- */
+.estado-activo { color: var(--primary); }
+.estado-prueba { color: #b7791f; }
+.estado-suspendido { color: #c0392b; }

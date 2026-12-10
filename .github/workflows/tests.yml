@@ -8,6 +8,17 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_ADMIN_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,3 +27,14 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: pytest -q
       - run: docker build -t kaja .
+      - run: sh -n deploy/backup.sh && sh -n deploy/initdb/01-kaja-app.sh
+      - run: cp .env.example .env && sed -i 's/^SECRET_KEY=$/SECRET_KEY=ci-ci-ci-ci-ci-ci-ci-ci-ci-ci-ci-ci/; s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=ci1/; s/^KAJA_DB_PASSWORD=$/KAJA_DB_PASSWORD=ci2/' .env
+      - name: Docker Compose levanta Kaja con PostgreSQL
+        run: |
+          docker compose up -d --build --wait --wait-timeout 120 db kaja
+          curl -fsS http://127.0.0.1:5055/healthz
+          docker compose exec -T -e KAJA_CLAVE=clave-de-prueba kaja python manage.py crear-negocio "Prueba CI" --dueno ci --ejemplo
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"ci","password":"clave-de-prueba"}' http://127.0.0.1:5055/api/login)
+          test "$code" = 200
+      - if: failure()
+        run: docker compose logs
