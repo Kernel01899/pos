@@ -54,6 +54,11 @@ MAX_LOGIN_FAILURES = 10
 LOGIN_WINDOW = timedelta(minutes=15)
 SESSION_HOURS = int(os.environ.get("SESSION_HOURS", 12))
 
+# Versión de Kaja (ver CHANGELOG.md).
+VERSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")
+with open(VERSION_FILE, encoding="utf-8") as _f:
+    VERSION = _f.read().strip()
+
 SECRET_KEY = os.environ.get("SECRET_KEY", "")
 if len(SECRET_KEY) < 32:
     raise RuntimeError(
@@ -407,6 +412,11 @@ def security_headers(resp):
     return resp
 
 
+@app.context_processor
+def inject_version():
+    return {"kaja_version": VERSION}
+
+
 @app.errorhandler(413)
 def too_large(_e):
     return error("La petición es demasiado grande", 413)
@@ -442,7 +452,7 @@ def manifest():
 @app.route("/healthz")
 def healthz():
     get_db().execute("SELECT 1")
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "version": VERSION})
 
 
 # ---------------------------------------------------- Negocio (Admin dueño)
@@ -692,6 +702,7 @@ def config():
             "payment_methods": sorted(PAYMENT_METHODS),
             "business_name": negocio()["nombre"],
             "negocio_id": g.cuenta["negocio_id"],
+            "version": VERSION,
             "user": current_user(),
             "role": current_role(),
             "ath_enabled": ath_cuenta().enabled,
