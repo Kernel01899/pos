@@ -16,10 +16,13 @@ def app_module(tmp_path, monkeypatch):
     monkeypatch.delenv("POS_PASSWORD", raising=False)
     monkeypatch.delenv("POS_USERS", raising=False)
     monkeypatch.delenv("REQUIRE_AUTH", raising=False)
+    monkeypatch.delenv("ATH_PUBLIC_TOKEN", raising=False)
     sys.modules.pop("app", None)
+    sys.modules.pop("ath", None)
     module = importlib.import_module("app")
     yield module
     sys.modules.pop("app", None)
+    sys.modules.pop("ath", None)
 
 
 @pytest.fixture

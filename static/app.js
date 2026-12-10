@@ -1,7 +1,12 @@
 const state = {
   products: [],
   cart: {}, // product_id -> quantity
+  config: { role: "dueno", ath_enabled: false },
+  online: navigator.onLine,
 };
+
+const PENDING_KEY = "kaja_pending_sales";
+const PRODUCTS_KEY = "kaja_products_cache";
 
 // ---------------------------------------------------------------- Tabs
 document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -39,18 +44,131 @@ function showError(err) {
 }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...opts,
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      headers: { "Content-Type": "application/json" },
+      ...opts,
+    });
+  } catch (_e) {
+    // fetch solo falla así cuando no hay red (apagón, wifi caído, servidor apagado).
+    setOnline(false);
+    const err = new Error("Sin conexión con el servidor");
+    err.offline = true;
+    throw err;
+  }
+  setOnline(true);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Error del servidor (${res.status})`);
+  if (!res.ok) {
+    const err = new Error(data.error || `Error del servidor (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
+}
+
+// ------------------------------------------------------------ Sin conexión
+// Las ventas en efectivo hechas sin conexión se guardan en este navegador y
+// se envían solas cuando vuelve la conexión.
+const uuid = () =>
+  crypto.randomUUID
+    ? crypto.randomUUID()
+    : "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) =>
+        (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16)
+      );
+
+const readPending = () => JSON.parse(localStorage.getItem(PENDING_KEY) || "[]");
+const writePending = (list) => localStorage.setItem(PENDING_KEY, JSON.stringify(list));
+
+function setOnline(value) {
+  if (state.online === value) return;
+  state.online = value;
+  renderConnection();
+  if (value) syncPending();
+}
+
+function renderConnection() {
+  const pending = readPending();
+  const failed = pending.filter((p) => p.error);
+  const bar = document.getElementById("offline-banner");
+  if (state.online && pending.length === 0) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  let text = state.online ? "Conectado" : "Sin conexión: solo ventas en efectivo";
+  if (pending.length) text += ` · ${pending.length} venta(s) pendientes de enviar`;
+  if (failed.length) text += ` · ${failed.length} con error: ${failed[0].error}`;
+  bar.textContent = text;
+  bar.classList.toggle("is-offline", !state.online);
+}
+
+let syncing = false;
+async function syncPending() {
+  if (syncing) return;
+  syncing = true;
+  try {
+    for (const sale of readPending()) {
+      if (sale.error) continue;
+      try {
+        await api("/api/sales/offline", { method: "POST", body: JSON.stringify(sale) });
+        writePending(readPending().filter((p) => p.client_id !== sale.client_id));
+      } catch (err) {
+        if (err.offline) break; // seguimos sin conexión: se reintenta luego
+        // El servidor la rechazó: se queda marcada para que el dueño la vea.
+        writePending(readPending().map((p) => (p.client_id === sale.client_id ? { ...p, error: err.message } : p)));
+      }
+    }
+    if (state.online) await loadProducts();
+  } catch (_e) {
+    /* reintento en la próxima vuelta */
+  } finally {
+    syncing = false;
+    renderConnection();
+  }
+}
+
+function saveOfflineSale(items) {
+  const totals = cartTotals();
+  const sale = {
+    client_id: uuid(),
+    created_at: new Date().toISOString(),
+    payment_method: "efectivo",
+    items,
+    total: totals.total / 100,
+  };
+  writePending([...readPending(), sale]);
+  // Bajar el stock local para no vender lo que ya no hay.
+  items.forEach((it) => {
+    const p = state.products.find((x) => x.id === it.product_id);
+    if (p) p.stock -= it.quantity;
+  });
+  localStorage.setItem(PRODUCTS_KEY, JSON.stringify(state.products));
+  return sale;
+}
+
+window.addEventListener("online", () => syncPending());
+window.addEventListener("offline", () => setOnline(false));
+setInterval(() => {
+  if (readPending().some((p) => !p.error)) syncPending();
+}, 30000);
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {
+    /* sin HTTPS no hay service worker; la cola de ventas sigue funcionando */
+  });
 }
 
 // ------------------------------------------------------------ Productos
 async function loadProducts() {
-  state.products = await api("/api/products");
+  try {
+    state.products = await api("/api/products");
+    localStorage.setItem(PRODUCTS_KEY, JSON.stringify(state.products));
+  } catch (err) {
+    const cached = localStorage.getItem(PRODUCTS_KEY);
+    if (!err.offline || !cached) throw err;
+    state.products = JSON.parse(cached); // catálogo guardado para vender sin conexión
+  }
   // Quitar del carrito productos que ya no existen o cantidades sin stock.
   Object.keys(state.cart).forEach((pid) => {
     const p = state.products.find((x) => x.id === Number(pid));
@@ -100,18 +218,28 @@ function changeQty(productId, delta) {
   renderCart();
 }
 
+function cartTotals() {
+  let subtotal = 0;
+  const byRate = {};
+  Object.entries(state.cart).forEach(([pid, qty]) => {
+    const product = state.products.find((p) => p.id === Number(pid));
+    if (!product) return;
+    const lineCents = toCents(product.price) * qty;
+    subtotal += lineCents;
+    byRate[product.ivu_rate] = (byRate[product.ivu_rate] || 0) + lineCents;
+  });
+  const ivu = Object.entries(byRate).reduce((sum, [rate, cents]) => sum + taxCents(cents, Number(rate)), 0);
+  return { subtotal, ivu, total: subtotal + ivu };
+}
+
 function renderCart() {
   const container = document.getElementById("cart-items");
   container.innerHTML = "";
-  let subtotalCents = 0;
-  const byRate = {};
 
   Object.entries(state.cart).forEach(([pid, qty]) => {
     const product = state.products.find((p) => p.id === Number(pid));
     if (!product) return;
     const lineCents = toCents(product.price) * qty;
-    subtotalCents += lineCents;
-    byRate[product.ivu_rate] = (byRate[product.ivu_rate] || 0) + lineCents;
 
     const line = document.createElement("div");
     line.className = "cart-line";
@@ -129,12 +257,79 @@ function renderCart() {
     container.appendChild(line);
   });
 
-  const ivuCents = Object.entries(byRate).reduce((sum, [rate, cents]) => sum + taxCents(cents, Number(rate)), 0);
-
-  document.getElementById("cart-subtotal").textContent = money(subtotalCents / 100);
-  document.getElementById("cart-ivu").textContent = money(ivuCents / 100);
-  document.getElementById("cart-total").textContent = money((subtotalCents + ivuCents) / 100);
+  const totals = cartTotals();
+  document.getElementById("cart-subtotal").textContent = money(totals.subtotal / 100);
+  document.getElementById("cart-ivu").textContent = money(totals.ivu / 100);
+  document.getElementById("cart-total").textContent = money(totals.total / 100);
   document.getElementById("checkout-btn").disabled = Object.keys(state.cart).length === 0;
+}
+
+function showSaleResult(sale) {
+  let html = `
+    <div class="receipt">
+      <div>Venta #${esc(sale.id)} — ${money(sale.total)} total (IVU ${money(sale.ivu)})</div>
+  `;
+  if (sale.payment_method === "ath_movil") {
+    const simulated = String(sale.ath_reference || "").startsWith("ATH-SIM-");
+    html += `<div>${simulated ? "Cobro simulado vía ATH Móvil" : "Pagado con ATH Móvil"}. Referencia:<code>${esc(sale.ath_reference)}</code></div>`;
+  } else {
+    html += `<div>Método: ${esc(paymentLabel(sale.payment_method))}</div>`;
+  }
+  (sale.warnings || []).forEach((w) => (html += `<div class="error-text">${esc(w)}</div>`));
+  html += `<div><a href="/recibo/${encodeURIComponent(sale.id)}" target="_blank" rel="noopener">Ver / imprimir recibo</a></div>`;
+  html += `</div>`;
+  document.getElementById("checkout-result").innerHTML = html;
+}
+
+async function finishSale() {
+  state.cart = {};
+  await loadProducts();
+}
+
+// Cobro real con ATH Móvil: el cliente acepta en su teléfono y aquí se espera.
+async function chargeWithATH(items) {
+  const resultBox = document.getElementById("checkout-result");
+  const phone = document.getElementById("ath-phone").value;
+  const payment = await api("/api/ath/payments", { method: "POST", body: JSON.stringify({ items, phone }) });
+  resultBox.innerHTML = `
+    <div class="receipt">
+      <div>Cobro de ${money(payment.total)} enviado a ATH Móvil.</div>
+      <div>Esperando que el cliente lo acepte en su teléfono…</div>
+      <button type="button" class="btn btn-ghost" id="ath-cancel">Cancelar cobro</button>
+    </div>`;
+  let cancelled = false;
+  document.getElementById("ath-cancel").addEventListener("click", async () => {
+    cancelled = true;
+    try {
+      await api(`/api/ath/payments/${payment.id}/cancel`, { method: "POST", body: "{}" });
+      resultBox.innerHTML = `<div class="error-text">Cobro cancelado.</div>`;
+    } catch (err) {
+      showError(err);
+    }
+  });
+
+  const deadline = Date.now() + 11 * 60 * 1000;
+  while (!cancelled && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 3000));
+    if (cancelled) return;
+    let st;
+    try {
+      st = await api(`/api/ath/payments/${payment.id}`);
+    } catch (err) {
+      if (err.offline) continue;
+      throw err;
+    }
+    if (st.status === "COMPLETED") {
+      showSaleResult(st.sale);
+      await finishSale();
+      return;
+    }
+    if (st.status === "CANCEL" || st.status === "FAILED") {
+      resultBox.innerHTML = `<div class="error-text">${esc(st.message || "El cobro no se completó.")}</div>`;
+      return;
+    }
+  }
+  if (!cancelled) resultBox.innerHTML = `<div class="error-text">El cobro expiró sin respuesta del cliente.</div>`;
 }
 
 document.getElementById("checkout-btn").addEventListener("click", async () => {
@@ -144,31 +339,36 @@ document.getElementById("checkout-btn").addEventListener("click", async () => {
   }));
   const paymentMethod = document.querySelector('input[name="payment"]:checked').value;
   const resultBox = document.getElementById("checkout-result");
+  const btn = document.getElementById("checkout-btn");
   resultBox.innerHTML = "";
+  btn.disabled = true;
 
   try {
+    if (paymentMethod === "ath_movil" && state.config.ath_enabled) {
+      await chargeWithATH(items);
+      return;
+    }
     const sale = await api("/api/sales", {
       method: "POST",
       body: JSON.stringify({ items, payment_method: paymentMethod }),
     });
-
-    let receiptHtml = `
-      <div class="receipt">
-        <div>Venta #${esc(sale.id)} — ${money(sale.total)} total (IVU ${money(sale.ivu)})</div>
-    `;
-    if (sale.payment_method === "ath_movil") {
-      receiptHtml += `<div>Cobro simulado vía ATH Móvil. Referencia:<code>${esc(sale.ath_reference)}</code></div>`;
-    } else {
-      receiptHtml += `<div>Método: ${esc(paymentLabel(sale.payment_method))}</div>`;
-    }
-    receiptHtml += `<div><a href="/recibo/${encodeURIComponent(sale.id)}" target="_blank" rel="noopener">Ver / imprimir recibo</a></div>`;
-    receiptHtml += `</div>`;
-    resultBox.innerHTML = receiptHtml;
-
-    state.cart = {};
-    await loadProducts();
+    showSaleResult(sale);
+    await finishSale();
   } catch (err) {
-    resultBox.innerHTML = `<div class="error-text">${esc(err.message)}</div>`;
+    if (err.offline && paymentMethod === "efectivo") {
+      const sale = saveOfflineSale(items);
+      resultBox.innerHTML = `<div class="receipt">Venta de ${money(sale.total)} en efectivo guardada <strong>sin conexión</strong>. Se enviará sola cuando vuelva la conexión.</div>`;
+      state.cart = {};
+      renderProductGrid();
+      renderCart();
+      renderConnection();
+    } else if (err.offline) {
+      resultBox.innerHTML = `<div class="error-text">Sin conexión: cobra en efectivo o espera a que vuelva la conexión.</div>`;
+    } else {
+      resultBox.innerHTML = `<div class="error-text">${esc(err.message)}</div>`;
+    }
+  } finally {
+    btn.disabled = Object.keys(state.cart).length === 0;
   }
 });
 
@@ -363,8 +563,32 @@ document.getElementById("report-period").addEventListener("change", () => loadRe
 
 // ------------------------------------------------------------------- Init
 loadProducts().catch(showError);
+function applyConfig(cfg) {
+  state.config = cfg;
+  const roleLabel = cfg.role === "cajero" ? "cajero" : "dueño";
+  document.getElementById("current-user").textContent = cfg.user !== "local" ? `${cfg.user} (${roleLabel})` : "";
+  // El cajero solo vende: se esconden Inventario y Reportes.
+  document.querySelectorAll("[data-owner-only]").forEach((el) => (el.hidden = cfg.role !== "dueno"));
+  document.getElementById("ath-sim-label").hidden = cfg.ath_enabled;
+  updatePaymentFields();
+}
+
+function updatePaymentFields() {
+  const method = document.querySelector('input[name="payment"]:checked').value;
+  document.getElementById("ath-phone-row").hidden = !(method === "ath_movil" && state.config.ath_enabled);
+}
+document.querySelectorAll('input[name="payment"]').forEach((r) => r.addEventListener("change", updatePaymentFields));
+
 api("/api/config")
   .then((cfg) => {
-    document.getElementById("current-user").textContent = cfg.user !== "local" ? `Usuario: ${cfg.user}` : "";
+    localStorage.setItem("kaja_config", JSON.stringify(cfg));
+    applyConfig(cfg);
   })
-  .catch(showError);
+  .catch((err) => {
+    const cached = localStorage.getItem("kaja_config");
+    if (err.offline && cached) applyConfig(JSON.parse(cached));
+    else showError(err);
+  });
+
+renderConnection();
+syncPending();

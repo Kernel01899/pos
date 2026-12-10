@@ -3,6 +3,8 @@ __pycache__/
 venv/
 .venv/
 .pytest_cache/
+kaja.db
+kaja.db-*
 negocito.db
 negocito.db-*
 *.log

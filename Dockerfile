@@ -13,10 +13,10 @@ COPY . .
 # La app corre con un usuario sin privilegios, dueño solo de /app/data.
 ENV DB_DIR=/app/data \
     REQUIRE_AUTH=1
-RUN useradd --system --uid 10001 --no-create-home negocito \
+RUN useradd --system --uid 10001 --no-create-home kaja \
     && mkdir -p /app/data \
-    && chown negocito:negocito /app/data
-USER negocito
+    && chown kaja:kaja /app/data
+USER kaja
 
 EXPOSE 5055
 

@@ -1,4 +1,4 @@
-# Negocito POS — Prototipo
+# Kaja — Punto de venta
 
 Punto de venta ligero para micronegocios en Puerto Rico. Resuelve lo que
 ATH Móvil Business, Clover y Square **no** hacen bien para negocios pequeños:
@@ -23,20 +23,41 @@ con él.
   separado.
 - **Anular ventas**: con motivo obligatorio; la venta queda en el historial
   marcada como anulada, devuelve el stock y no cuenta en los reportes.
-- **Usuarios**: varios usuarios con contraseña; cada venta y cambio queda
-  registrado con el usuario que lo hizo.
+- **Usuarios y roles**: varios usuarios con contraseña. El **dueño** puede
+  todo; el **cajero** solo vende y ve recibos (no ve Inventario ni Reportes,
+  no edita precios ni anula). Cada venta y cambio queda registrado con el
+  usuario que lo hizo.
+- **Sin conexión (apagones)**: si se cae la red, las ventas en **efectivo**
+  se guardan en el navegador y se envían solas al volver la conexión (sin
+  duplicarse, con su hora original). Con HTTPS, la app además abre sin
+  conexión (service worker) y se puede instalar en la tablet como app.
+- **ATH Móvil real** (opcional): con los tokens de ATH Business, el cobro le
+  llega al teléfono del cliente, la caja espera su aprobación y registra la
+  venta. Anular una venta pagada con ATH devuelve el dinero.
 - **Backups**: copia diaria automática (servicio `backup` en Docker) y botón
   "Descargar backup" en Reportes.
 
-## Nota sobre "ATH Móvil"
+## ATH Móvil
 
-El botón de pago con ATH Móvil genera una **referencia simulada**
-(`ATH-SIM-XXXXXXXX`). No hay integración real con la API de ATH Business —
-eso requeriría credenciales de comerciante reales. En una versión de
-producción, ese punto del código (`create_sale` en `app.py`, sección
-"Simulación de cobro ATH Móvil") se reemplazaría por una llamada real a su
-API para generar el cobro (pATH) y confirmar el pago vía webhook, lo cual
-requiere un acuerdo de comerciante con ATH Business.
+Sin configurar, el cobro con ATH Móvil es **simulado** (referencia
+`ATH-SIM-XXXXXXXX`), útil para probar.
+
+Para cobrar de verdad necesitas una cuenta de **ATH Business**. En su app,
+en Configuración → Integración, están el token público y el privado. Ponlos
+en `.env`:
+
+```bash
+ATH_PUBLIC_TOKEN=...
+ATH_PRIVATE_TOKEN=...   # necesario para devolver dinero al anular
+```
+
+Flujo en caja: eliges ATH Móvil, escribes el teléfono del cliente y pulsas
+Cobrar. Al cliente le llega la solicitud en ATH Móvil; cuando la acepta, la
+caja la autoriza y registra la venta. Límites de ATH: $1.00 a $1,500.00 por
+cobro. Usa la [API oficial "Payment Button"](https://github.com/evertec/ATHM-Payment-Button-API)
+(código en `ath.py`). **Pruébalo con un cobro pequeño antes de usarlo con
+clientes**: esta integración se probó contra la documentación, no contra una
+cuenta real.
 
 ATH Móvil es una marca de Evertec. Este proyecto no está afiliado a Evertec.
 
@@ -82,8 +103,8 @@ docker compose up -d --build
 ```
 
 Esto construye la imagen, corre la app con `gunicorn` (no el servidor de
-desarrollo de Flask) y guarda `negocito.db` en un volumen de Docker
-(`negocito_data`) para que los datos sobrevivan a un `docker compose down`
+desarrollo de Flask) y guarda `kaja.db` en un volumen de Docker
+(`negocito_data`, nombre de antes del cambio de nombre; no lo cambies) para que los datos sobrevivan a un `docker compose down`
 o a un rebuild. Abre `http://TU_SERVIDOR:5055`.
 
 Comandos útiles:
@@ -97,25 +118,30 @@ docker compose up -d --build  # reconstruir tras cambios en el código
 Si prefieres Docker sin compose:
 
 ```bash
-docker build -t negocito-pos .
-docker run -d -p 5055:5055 -v negocito_data:/app/data --env-file .env --name negocito-pos negocito-pos
+docker build -t kaja .
+docker run -d -p 5055:5055 -v negocito_data:/app/data --env-file .env --name kaja kaja
 ```
+
+**Si ya tenías la versión "Negocito POS" corriendo**: el servicio ahora se
+llama `kaja`, así que actualiza con `docker compose up -d --build --remove-orphans`
+(los datos se conservan: el volumen es el mismo y `negocito.db` se renombra
+sola a `kaja.db`).
 
 **Si ya tenías el contenedor corriendo** con una versión anterior: la imagen
 ahora corre con un usuario sin privilegios (uid 10001), así que una sola vez
 hay que darle el volumen existente:
 
 ```bash
-docker compose run --rm -u root negocito-pos chown -R 10001:10001 /app/data
+docker compose run --rm -u root kaja chown -R 10001:10001 /app/data
 ```
 
 ### Usuarios y contraseña
 
 En Docker la app **no arranca sin contraseña**. Define en `.env` uno o varios
-usuarios:
+usuarios con su rol (`dueno` o `cajero`; sin rol = dueño):
 
 ```bash
-POS_USERS=dueno:una-clave-larga,cajero1:otra-clave-larga
+POS_USERS=ana:una-clave-larga:dueno,cajero1:otra-clave-larga:cajero
 ```
 
 Tras 10 intentos fallidos en 15 minutos, esa IP queda bloqueada 15 minutos.
@@ -140,8 +166,8 @@ El servicio `backup` guarda una copia diaria en `/app/data/backups` (las
 últimas 30). Para una copia ahora o para sacarla del servidor:
 
 ```bash
-docker compose exec negocito-pos python backup.py
-docker compose cp negocito-pos:/app/data/backups ./backups
+docker compose exec kaja python backup.py
+docker compose cp kaja:/app/data/backups ./backups
 ```
 
 También puedes bajar una copia desde Reportes → "Descargar backup".
@@ -150,9 +176,10 @@ También puedes bajar una copia desde Reportes → "Descargar backup".
 
 | Variable | Default | Para qué |
 | --- | --- | --- |
-| `DB_DIR` | carpeta del código | Dónde vive `negocito.db` |
+| `DB_DIR` | carpeta del código | Dónde vive `kaja.db` |
 | `APP_TZ` | `America/Puerto_Rico` | Zona horaria de los reportes |
-| `POS_USERS` | vacía | Usuarios: `ana:clave,luis:clave2` |
+| `POS_USERS` | vacía | Usuarios: `ana:clave:dueno,luis:clave2:cajero` |
+| `ATH_PUBLIC_TOKEN`, `ATH_PRIVATE_TOKEN` | vacías | Cobro real con ATH Móvil |
 | `POS_USER` / `POS_PASSWORD` | vacías | Un solo usuario (alternativa) |
 | `REQUIRE_AUTH` | `1` en Docker | No arrancar sin contraseña |
 | `TRUST_PROXY` | `0` | `1` detrás de Caddy/Nginx |
@@ -173,7 +200,8 @@ largas y distintas para cada usuario.
 
 ## Stack
 
-- Backend: Flask + SQLite (archivo `negocito.db`; en Docker vive en el
+- Backend: Flask + SQLite (archivo `kaja.db`; una `negocito.db` vieja se
+  renombra sola; en Docker vive en el
   volumen `/app/data`, configurable con la variable `DB_DIR`)
 - Servidor de producción: gunicorn (2 workers)
 - Frontend: HTML/CSS/JS vanilla, sin build step, mobile-first
@@ -181,10 +209,8 @@ largas y distintas para cada usuario.
 
 ## Siguientes pasos sugeridos
 
-1. Integración real con la API de ATH Business (o Stripe/Square como
-   respaldo para tarjeta).
-2. Multi-negocio (hoy es de un solo negocio) y roles (dueño vs. cajero).
-3. Certificación como terminal fiscal o integración con un procesador
+1. Probar ATH Móvil con una cuenta real de ATH Business.
+2. Cobro con tarjeta integrado (hoy "Tarjeta" solo registra el método).
+3. Multi-negocio (hoy es de un solo negocio).
+4. Certificación como terminal fiscal o integración con un procesador
    certificado por Hacienda.
-4. Modo offline (service worker) para zonas con mala conexión o durante
-   apagones — relevante dado el contexto energético de la isla.

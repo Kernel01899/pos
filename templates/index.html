@@ -4,19 +4,23 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>{{ business_name }}</title>
+<meta name="theme-color" content="#0f9d58" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<link rel="icon" href="{{ url_for('static', filename='icon.svg') }}" type="image/svg+xml" />
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">🧾 Negocito <span>POS</span></div>
+    <div class="brand">🧾 Kaja</div>
     <nav class="tabs">
       <button class="tab-btn active" data-tab="vender">Vender</button>
-      <button class="tab-btn" data-tab="inventario">Inventario</button>
-      <button class="tab-btn" data-tab="reportes">Reportes</button>
+      <button class="tab-btn" data-tab="inventario" data-owner-only>Inventario</button>
+      <button class="tab-btn" data-tab="reportes" data-owner-only>Reportes</button>
     </nav>
     <div id="current-user" class="current-user"></div>
   </header>
 
+  <div id="offline-banner" class="offline-banner" role="status" hidden></div>
   <div id="error-banner" class="error-banner" role="alert" hidden></div>
 
   <main>
@@ -38,7 +42,10 @@
           </div>
 
           <div class="payment-methods">
-            <label><input type="radio" name="payment" value="ath_movil" checked> ATH Móvil <em>(simulado)</em></label>
+            <label><input type="radio" name="payment" value="ath_movil" checked> ATH Móvil <em id="ath-sim-label">(simulado)</em></label>
+            <div id="ath-phone-row" class="ath-phone-row" hidden>
+              <input type="tel" id="ath-phone" placeholder="Teléfono ATH Móvil del cliente" inputmode="numeric" autocomplete="off" />
+            </div>
             <label><input type="radio" name="payment" value="tarjeta"> Tarjeta</label>
             <label><input type="radio" name="payment" value="efectivo"> Efectivo</label>
           </div>
@@ -50,7 +57,7 @@
     </section>
 
     <!-- ================= INVENTARIO ================= -->
-    <section id="tab-inventario" class="tab-panel">
+    <section id="tab-inventario" class="tab-panel" data-owner-only>
       <div class="card">
         <h2>Agregar / editar producto</h2>
         <form id="product-form" class="inline-form">
@@ -78,7 +85,7 @@
     </section>
 
     <!-- ================= REPORTES ================= -->
-    <section id="tab-reportes" class="tab-panel">
+    <section id="tab-reportes" class="tab-panel" data-owner-only>
       <div class="card">
         <div class="report-header">
           <h2>Resumen de ventas</h2>
@@ -135,7 +142,7 @@
     </section>
   </main>
 
-  <footer class="legal">ATH Móvil es una marca de Evertec. Esta app no está afiliada a Evertec; el cobro con ATH Móvil es una simulación.</footer>
+  <footer class="legal">ATH Móvil es una marca de Evertec. Kaja no está afiliada a Evertec.</footer>
 
   <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
