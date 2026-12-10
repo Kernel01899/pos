@@ -14,6 +14,8 @@ def app_module(tmp_path, monkeypatch):
     monkeypatch.setenv("DB_DIR", str(tmp_path))
     monkeypatch.delenv("POS_USER", raising=False)
     monkeypatch.delenv("POS_PASSWORD", raising=False)
+    monkeypatch.delenv("POS_USERS", raising=False)
+    monkeypatch.delenv("REQUIRE_AUTH", raising=False)
     sys.modules.pop("app", None)
     module = importlib.import_module("app")
     yield module

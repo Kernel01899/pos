@@ -11,7 +11,8 @@ COPY . .
 # La base de datos SQLite vive en /app/data para poder montarla como volumen
 # y que los datos sobrevivan a un `docker compose down` / rebuild.
 # La app corre con un usuario sin privilegios, dueño solo de /app/data.
-ENV DB_DIR=/app/data
+ENV DB_DIR=/app/data \
+    REQUIRE_AUTH=1
 RUN useradd --system --uid 10001 --no-create-home negocito \
     && mkdir -p /app/data \
     && chown negocito:negocito /app/data

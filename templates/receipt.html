@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Recibo #{{ sale.id }} — {{ business_name }}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='receipt.css') }}" />
+</head>
+<body>
+  <div class="receipt-paper">
+    <header>
+      <h1>{{ business_name }}</h1>
+      {% if business_address %}<div>{{ business_address }}</div>{% endif %}
+      {% if merchant_id %}<div>Reg. Comerciante: {{ merchant_id }}</div>{% endif %}
+    </header>
+
+    {% if sale.voided_at %}
+      <div class="void-stamp">ANULADA — {{ sale.void_reason }}</div>
+    {% endif %}
+
+    <div class="meta">
+      <div>Recibo núm. <strong>{{ '%06d' % sale.id }}</strong></div>
+      <div>{{ when.strftime('%d/%m/%Y %I:%M %p') }}</div>
+      {% if sale.user %}<div>Atendido por: {{ sale.user }}</div>{% endif %}
+    </div>
+
+    <table>
+      <thead><tr><th>Cant.</th><th>Descripción</th><th class="num">Precio</th><th class="num">Total</th></tr></thead>
+      <tbody>
+        {% for it in items %}
+        <tr>
+          <td>{{ it.quantity }}</td>
+          <td>{{ it.product_name }}</td>
+          <td class="num">{{ '%.2f' % it.unit_price }}</td>
+          <td class="num">{{ '%.2f' % it.line_total }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+
+    <dl class="totals">
+      {% if sale.taxable is not none %}
+        <dt>Ventas gravables</dt><dd>${{ '%.2f' % sale.taxable }}</dd>
+        <dt>Ventas exentas</dt><dd>${{ '%.2f' % sale.exempt }}</dd>
+        <dt>IVU estatal</dt><dd>${{ '%.2f' % sale.ivu_state }}</dd>
+        <dt>IVU municipal</dt><dd>${{ '%.2f' % sale.ivu_municipal }}</dd>
+      {% else %}
+        <dt>Subtotal</dt><dd>${{ '%.2f' % sale.subtotal }}</dd>
+        <dt>IVU</dt><dd>${{ '%.2f' % sale.ivu }}</dd>
+      {% endif %}
+      <dt class="grand">Total</dt><dd class="grand">${{ '%.2f' % sale.total }}</dd>
+      <dt>Pago</dt><dd>{{ payment_label.get(sale.payment_method, sale.payment_method) }}</dd>
+      {% if sale.ath_reference %}<dt>Ref. ATH</dt><dd>{{ sale.ath_reference }}</dd>{% endif %}
+    </dl>
+
+    <footer>¡Gracias por su compra!</footer>
+  </div>
+
+  <div class="actions">
+    <button id="print-btn" type="button">Imprimir</button>
+  </div>
+  <script src="{{ url_for('static', filename='receipt.js') }}"></script>
+</body>
+</html>

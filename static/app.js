@@ -119,7 +119,7 @@ function renderCart() {
       <span>${esc(product.name)}</span>
       <span class="qty-controls">
         <button data-action="minus">−</button>
-        <strong style="margin:0 8px">${qty}</strong>
+        <strong class="qty">${qty}</strong>
         <button data-action="plus">+</button>
       </span>
       <span>${money(lineCents / 100)}</span>
@@ -161,6 +161,7 @@ document.getElementById("checkout-btn").addEventListener("click", async () => {
     } else {
       receiptHtml += `<div>Método: ${esc(paymentLabel(sale.payment_method))}</div>`;
     }
+    receiptHtml += `<div><a href="/recibo/${encodeURIComponent(sale.id)}" target="_blank" rel="noopener">Ver / imprimir recibo</a></div>`;
     receiptHtml += `</div>`;
     resultBox.innerHTML = receiptHtml;
 
@@ -205,13 +206,13 @@ function fillProductForm(p) {
   document.getElementById("p-stock").value = p.stock;
   document.getElementById("p-threshold").value = p.low_stock_threshold;
   document.getElementById("p-ivu").value = (p.ivu_rate * 100).toFixed(1);
-  document.getElementById("product-cancel").style.display = "inline-block";
+  document.getElementById("product-cancel").hidden = false;
 }
 
 function resetProductForm() {
   document.getElementById("product-form").reset();
   document.getElementById("product-id").value = "";
-  document.getElementById("product-cancel").style.display = "none";
+  document.getElementById("product-cancel").hidden = true;
 }
 
 document.getElementById("product-cancel").addEventListener("click", resetProductForm);
@@ -262,6 +263,10 @@ async function loadReports() {
   document.getElementById("stat-subtotal").textContent = money(summary.subtotal);
   document.getElementById("stat-ivu").textContent = money(summary.ivu);
   document.getElementById("stat-total").textContent = money(summary.total);
+  document.getElementById("stat-voided").textContent = summary.voided_count
+    ? `${summary.voided_count} venta(s) anulada(s) en este período (no cuentan en los totales).`
+    : "";
+  document.getElementById("export-csv").href = `/api/reports/sales.csv?period=${encodeURIComponent(period)}`;
 
   const methodList = document.getElementById("report-by-method");
   methodList.innerHTML = "";
@@ -296,9 +301,70 @@ async function loadReports() {
     li.innerHTML = `<span>${esc(p.name)}</span><span>${esc(p.stock)} unid.</span>`;
     lowList.appendChild(li);
   });
+
+  await Promise.all([loadRecentSales(), loadAudit()]);
+}
+
+const localTime = (iso) =>
+  new Date(`${iso}Z`).toLocaleString("es-PR", { timeZone: "America/Puerto_Rico", dateStyle: "short", timeStyle: "short" });
+
+async function loadRecentSales() {
+  const sales = await api("/api/sales?limit=20");
+  const tbody = document.querySelector("#sales-table tbody");
+  tbody.innerHTML = "";
+  if (sales.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6">Sin ventas aún</td></tr>';
+  }
+  sales.forEach((s) => {
+    const tr = document.createElement("tr");
+    if (s.voided_at) tr.classList.add("voided");
+    tr.innerHTML = `
+      <td>${esc(s.id)}</td>
+      <td>${esc(localTime(s.created_at))}</td>
+      <td>${esc(s.user || "")}</td>
+      <td>${esc(paymentLabel(s.payment_method))}</td>
+      <td>${money(s.total)}</td>
+      <td>
+        <a class="link-btn" href="/recibo/${encodeURIComponent(s.id)}" target="_blank" rel="noopener">Recibo</a>
+        ${s.voided_at ? `<span class="muted" title="${esc(s.void_reason)}">Anulada</span>` : '<button class="link-btn danger" data-action="void">Anular</button>'}
+      </td>
+    `;
+    const voidBtn = tr.querySelector('[data-action="void"]');
+    if (voidBtn) voidBtn.addEventListener("click", () => voidSale(s));
+    tbody.appendChild(tr);
+  });
+}
+
+async function voidSale(sale) {
+  const reason = prompt(`Motivo para anular la venta #${sale.id} (${money(sale.total)}):`);
+  if (reason === null) return;
+  try {
+    await api(`/api/sales/${sale.id}/void`, { method: "POST", body: JSON.stringify({ reason }) });
+    await Promise.all([loadReports(), loadProducts()]);
+  } catch (err) {
+    showError(err);
+  }
+}
+
+async function loadAudit() {
+  const entries = await api("/api/audit?limit=30");
+  const list = document.getElementById("audit-list");
+  list.innerHTML = "";
+  if (entries.length === 0) list.innerHTML = "<li>Sin actividad aún</li>";
+  entries.forEach((e) => {
+    const li = document.createElement("li");
+    li.innerHTML = `<span>${esc(e.action.replace(/_/g, " "))}: ${esc(e.details || "")}</span>
+      <small>${esc(e.user)} · ${esc(localTime(e.created_at))}</small>`;
+    list.appendChild(li);
+  });
 }
 
 document.getElementById("report-period").addEventListener("change", () => loadReports().catch(showError));
 
 // ------------------------------------------------------------------- Init
 loadProducts().catch(showError);
+api("/api/config")
+  .then((cfg) => {
+    document.getElementById("current-user").textContent = cfg.user !== "local" ? `Usuario: ${cfg.user}` : "";
+  })
+  .catch(showError);

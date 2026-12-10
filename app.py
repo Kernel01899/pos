@@ -5,17 +5,21 @@ ventas con cálculo automático de IVU, reportes, y un flujo simulado de
 cobro vía "ATH Móvil" (mock — en producción se conectaría a la API real
 de ATH Business en vez de competir con ella).
 """
+import csv
 import hmac
+import io
 import logging
 import os
 import sqlite3
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from flask import Flask, Response, g, jsonify, render_template, request
+from flask import Flask, Response, abort, g, jsonify, render_template, request, send_file
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 APP_DIR = Path(__file__).parent
 # DB_DIR permite montar un volumen de Docker (o cualquier disco persistente)
@@ -27,19 +31,60 @@ DB_PATH = DB_DIR / "negocito.db"
 # Tasa de IVU por defecto: 11.5% (10.5% estatal + 1% municipal). Cada
 # producto puede tener su propia tasa (p. ej. 0 para artículos exentos).
 DEFAULT_IVU_RATE = 0.115
+# Parte municipal del IVU (1%); el resto de la tasa es la parte estatal.
+MUNICIPAL_IVU_RATE = 0.01
 # Zona horaria del negocio: define qué es "hoy" en los reportes.
 LOCAL_TZ = ZoneInfo(os.environ.get("APP_TZ", "America/Puerto_Rico"))
 
 PAYMENT_METHODS = {"ath_movil", "tarjeta", "efectivo"}
 MAX_SALES_LIMIT = 200
 
-# Autenticación básica opcional: si POS_USER y POS_PASSWORD están definidos,
-# toda la app (páginas y API) pide usuario y contraseña.
-POS_USER = os.environ.get("POS_USER")
-POS_PASSWORD = os.environ.get("POS_PASSWORD")
+# Límites para que nadie pueda llenar el disco o romper la app con valores absurdos.
+MAX_NAME_LEN = 120
+MAX_CATEGORY_LEN = 60
+MAX_REASON_LEN = 200
+MAX_PRICE = Decimal("100000")
+MAX_STOCK = 1_000_000
+MAX_QTY = 10_000
+MAX_ITEMS = 200
+
+# Datos del comerciante que salen en el recibo.
+BUSINESS_NAME = os.environ.get("BUSINESS_NAME", "Negocito POS")
+BUSINESS_ADDRESS = os.environ.get("BUSINESS_ADDRESS", "")
+MERCHANT_ID = os.environ.get("MERCHANT_ID", "")  # Núm. de Registro de Comerciante
+
+
+def _load_users():
+    """Usuarios desde POS_USER/POS_PASSWORD y/o POS_USERS="ana:clave1,luis:clave2"."""
+    users = {}
+    if os.environ.get("POS_USER") and os.environ.get("POS_PASSWORD"):
+        users[os.environ["POS_USER"]] = os.environ["POS_PASSWORD"]
+    for pair in filter(None, (p.strip() for p in os.environ.get("POS_USERS", "").split(","))):
+        name, sep, password = pair.partition(":")
+        if not sep or not name or not password:
+            raise RuntimeError(f"POS_USERS mal formado cerca de {name!r}: usa usuario:clave,usuario2:clave2")
+        users[name] = password
+    return users
+
+
+USERS = _load_users()
+# En Docker REQUIRE_AUTH=1: la app no arranca sin contraseña.
+if os.environ.get("REQUIRE_AUTH") == "1" and not USERS:
+    raise RuntimeError(
+        "Falta la contraseña: define POS_USER y POS_PASSWORD (o POS_USERS) en el archivo .env. "
+        "Para correr sin contraseña a propósito, pon REQUIRE_AUTH=0."
+    )
+
+# Bloqueo por fuerza bruta: tantos intentos fallidos por IP en esta ventana.
+MAX_LOGIN_FAILURES = 10
+LOGIN_WINDOW = timedelta(minutes=15)
 
 log = logging.getLogger("negocito")
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
+if os.environ.get("TRUST_PROXY") == "1":
+    # Detrás de Caddy/Nginx: usar la IP real del cliente para el bloqueo.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
 
 # ------------------------------------------------------------- Utilidades
@@ -58,6 +103,37 @@ def from_cents(cents: int) -> float:
 
 def tax_cents(subtotal_cents: int, rate: float) -> int:
     return int((Decimal(subtotal_cents) * Decimal(str(rate))).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def split_ivu(subtotal_by_rate):
+    """Separa gravable/exento e IVU estatal/municipal, en centavos."""
+    taxable = exempt = state = municipal = 0
+    for rate, sub in subtotal_by_rate.items():
+        if rate <= 0:
+            exempt += sub
+            continue
+        taxable += sub
+        total_tax = tax_cents(sub, rate)
+        muni = min(tax_cents(sub, MUNICIPAL_IVU_RATE), total_tax)
+        municipal += muni
+        state += total_tax - muni
+    return {"taxable": taxable, "exempt": exempt, "ivu_state": state, "ivu_municipal": municipal}
+
+
+def to_local(iso_utc):
+    """Convierte la hora UTC guardada a la hora local del negocio."""
+    return datetime.fromisoformat(iso_utc).replace(tzinfo=timezone.utc).astimezone(LOCAL_TZ)
+
+
+def current_user():
+    return g.get("user") or "local"
+
+
+def audit(db, action, details=""):
+    db.execute(
+        "INSERT INTO audit_log (created_at, user, action, details) VALUES (?, ?, ?, ?)",
+        (utc_now_iso(), current_user(), action, details),
+    )
 
 
 def error(message, status=400):
@@ -127,6 +203,19 @@ def init_db():
             unit_price REAL NOT NULL,
             line_total REAL NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            user TEXT NOT NULL,
+            action TEXT NOT NULL,
+            details TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS auth_failures (
+            ip TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         """
     )
 
@@ -137,7 +226,21 @@ def init_db():
         db.execute(f"ALTER TABLE products ADD COLUMN ivu_rate REAL NOT NULL DEFAULT {DEFAULT_IVU_RATE}")
     if "active" not in cols:
         db.execute("ALTER TABLE products ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+    sale_cols = _columns(db, "sales")
+    for col, kind in [
+        ("user", "TEXT"),
+        ("taxable", "REAL"),
+        ("exempt", "REAL"),
+        ("ivu_state", "REAL"),
+        ("ivu_municipal", "REAL"),
+        ("voided_at", "TEXT"),
+        ("void_reason", "TEXT"),
+        ("voided_by", "TEXT"),
+    ]:
+        if col not in sale_cols:
+            db.execute(f"ALTER TABLE sales ADD COLUMN {col} {kind}")
     db.execute("CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_auth_failures_ip ON auth_failures(ip, created_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON sale_items(sale_id)")
 
     # Seed de ejemplo si la tabla de productos está vacía. Va dentro de la
@@ -159,27 +262,66 @@ def init_db():
 
 
 # ---------------------------------------------------------- Autenticación
+def _check_password(username, password):
+    expected = USERS.get(username or "")
+    # compare_digest también cuando el usuario no existe, para no delatarlo por tiempo.
+    ok = hmac.compare_digest((password or "").encode(), (expected or "\0").encode())
+    return ok and expected is not None
+
+
 @app.before_request
 def require_auth():
-    if not (POS_USER and POS_PASSWORD) or request.endpoint == "healthz":
+    if not USERS or request.endpoint in ("healthz", "static"):
         return None
+
+    db = get_db()
+    ip = request.remote_addr or "?"
+    since = (datetime.now(timezone.utc) - LOGIN_WINDOW).replace(tzinfo=None).isoformat()
+    failures = db.execute(
+        "SELECT COUNT(*) AS c FROM auth_failures WHERE ip = ? AND created_at >= ?", (ip, since)
+    ).fetchone()["c"]
+    if failures >= MAX_LOGIN_FAILURES:
+        return Response("Demasiados intentos. Espera 15 minutos.", 429, {"Retry-After": "900"})
+
     auth = request.authorization
-    if (
-        auth
-        and auth.type == "basic"
-        and hmac.compare_digest(auth.username or "", POS_USER)
-        and hmac.compare_digest(auth.password or "", POS_PASSWORD)
-    ):
-        return None
+    if auth and auth.type == "basic":
+        if _check_password(auth.username, auth.password):
+            g.user = auth.username
+            if failures:
+                db.execute("DELETE FROM auth_failures WHERE ip = ?", (ip,))
+            return None
+        db.execute("INSERT INTO auth_failures (ip, created_at) VALUES (?, ?)", (ip, utc_now_iso()))
+        db.execute("DELETE FROM auth_failures WHERE created_at < ?", (since,))
     return Response(
-        "Autenticación requerida", 401, {"WWW-Authenticate": 'Basic realm="Negocito POS"'}
+        "Autenticación requerida", 401, {"WWW-Authenticate": 'Basic realm="Negocito POS", charset="UTF-8"'}
     )
+
+
+@app.after_request
+def security_headers(resp):
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    )
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    if request.path.startswith("/api/") or request.path.startswith("/recibo/"):
+        resp.headers["Cache-Control"] = "no-store"
+    if request.is_secure:
+        resp.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return resp
+
+
+@app.errorhandler(413)
+def too_large(_e):
+    return error("La petición es demasiado grande", 413)
 
 
 # ------------------------------------------------------------------ Pages
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", business_name=BUSINESS_NAME)
 
 
 @app.route("/healthz")
@@ -207,6 +349,8 @@ def validate_product(data, current=None):
 
     name = str(field("name") or "").strip()
     category = str(field("category") or "").strip() or "General"
+    if len(name) > MAX_NAME_LEN or len(category) > MAX_CATEGORY_LEN:
+        return None, f"Nombre máx. {MAX_NAME_LEN} caracteres y categoría máx. {MAX_CATEGORY_LEN}"
     price = field("price")
     if not name or price in (None, ""):
         return None, "Nombre y precio son requeridos"
@@ -221,6 +365,8 @@ def validate_product(data, current=None):
         return None, "Precio e IVU deben ser números válidos"
     if price < 0 or stock < 0 or threshold < 0:
         return None, "Precio, cantidad y umbral no pueden ser negativos"
+    if price > MAX_PRICE or stock > MAX_STOCK or threshold > MAX_STOCK:
+        return None, f"Precio máx. ${MAX_PRICE} y cantidad máx. {MAX_STOCK:,}"
     if not (0 <= ivu_rate <= 1):
         return None, "La tasa de IVU debe estar entre 0 y 1 (ej. 0.115)"
 
@@ -242,7 +388,14 @@ def get_product(db, product_id):
 
 @app.route("/api/config", methods=["GET"])
 def config():
-    return jsonify({"default_ivu_rate": DEFAULT_IVU_RATE, "payment_methods": sorted(PAYMENT_METHODS)})
+    return jsonify(
+        {
+            "default_ivu_rate": DEFAULT_IVU_RATE,
+            "payment_methods": sorted(PAYMENT_METHODS),
+            "business_name": BUSINESS_NAME,
+            "user": current_user(),
+        }
+    )
 
 
 @app.route("/api/products", methods=["GET"])
@@ -264,6 +417,7 @@ def create_product():
         "VALUES (:name, :category, :price, :stock, :low_stock_threshold, :ivu_rate, :created_at)",
         {**values, "created_at": utc_now_iso()},
     )
+    audit(db, "producto_creado", f"#{cur.lastrowid} {values['name']} ${values['price']:.2f} stock {values['stock']}")
     return jsonify(dict(get_product(db, cur.lastrowid))), 201
 
 
@@ -283,6 +437,8 @@ def update_product(product_id):
         "low_stock_threshold=:low_stock_threshold, ivu_rate=:ivu_rate WHERE id=:id",
         {**values, "id": product_id},
     )
+    changes = ", ".join(f"{k}: {row[k]} → {v}" for k, v in values.items() if row[k] != v)
+    audit(db, "producto_editado", f"#{product_id} {changes or 'sin cambios'}")
     return jsonify(dict(get_product(db, product_id)))
 
 
@@ -293,6 +449,7 @@ def delete_product(product_id):
     cur = db.execute("UPDATE products SET active = 0 WHERE id = ? AND active = 1", (product_id,))
     if cur.rowcount == 0:
         return error("Producto no encontrado", 404)
+    audit(db, "producto_archivado", f"#{product_id}")
     return jsonify({"ok": True})
 
 
@@ -309,6 +466,8 @@ def create_sale():
         return error("Método de pago inválido")
     if not isinstance(items, list) or not items:
         return error("La venta necesita al menos un producto")
+    if len(items) > MAX_ITEMS:
+        return error(f"Máximo {MAX_ITEMS} líneas por venta")
 
     # Agrupar por producto: si el mismo producto aparece en varias líneas,
     # el stock se valida contra la cantidad total.
@@ -324,6 +483,8 @@ def create_sale():
         if qty <= 0:
             return error("Cantidad debe ser mayor a cero")
         quantities[pid] = quantities.get(pid, 0) + qty
+        if quantities[pid] > MAX_QTY:
+            return error(f"Máximo {MAX_QTY:,} unidades por producto")
 
     db = get_db()
     # BEGIN IMMEDIATE bloquea escrituras de otros workers hasta el COMMIT,
@@ -357,7 +518,8 @@ def create_sale():
             )
 
         subtotal_cents = sum(subtotal_by_rate.values())
-        ivu_cents = sum(tax_cents(sub, rate) for rate, sub in subtotal_by_rate.items())
+        split = split_ivu(subtotal_by_rate)
+        ivu_cents = split["ivu_state"] + split["ivu_municipal"]
         total_cents = subtotal_cents + ivu_cents
 
         # --- Simulación de cobro ATH Móvil ---
@@ -370,8 +532,8 @@ def create_sale():
 
         now = utc_now_iso()
         cur = db.execute(
-            "INSERT INTO sales (created_at, subtotal, ivu, total, payment_method, ath_reference) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sales (created_at, subtotal, ivu, total, payment_method, ath_reference, user, "
+            "taxable, exempt, ivu_state, ivu_municipal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 now,
                 from_cents(subtotal_cents),
@@ -379,6 +541,8 @@ def create_sale():
                 from_cents(total_cents),
                 payment_method,
                 ath_reference,
+                current_user(),
+                *(from_cents(split[k]) for k in ("taxable", "exempt", "ivu_state", "ivu_municipal")),
             ),
         )
         sale_id = cur.lastrowid
@@ -393,6 +557,7 @@ def create_sale():
                 "UPDATE products SET stock = stock - ? WHERE id = ?",
                 (it["quantity"], it["product_id"]),
             )
+        audit(db, "venta", f"#{sale_id} ${from_cents(total_cents):.2f} {payment_method}")
         db.execute("COMMIT")
     except Exception:
         if db.in_transaction:
@@ -406,11 +571,49 @@ def create_sale():
             "items": resolved_items,
             "subtotal": from_cents(subtotal_cents),
             "ivu": from_cents(ivu_cents),
+            **{k: from_cents(v) for k, v in split.items()},
             "total": from_cents(total_cents),
             "payment_method": payment_method,
             "ath_reference": ath_reference,
+            "user": current_user(),
         }
     ), 201
+
+
+@app.route("/api/sales/<int:sale_id>/void", methods=["POST"])
+def void_sale(sale_id):
+    """Anula una venta: queda en el historial marcada, y el stock se devuelve."""
+    data = request.get_json(silent=True)
+    reason = str((data or {}).get("reason") or "").strip() if isinstance(data, dict) else ""
+    if not reason:
+        return error("Indica el motivo de la anulación")
+    if len(reason) > MAX_REASON_LEN:
+        return error(f"Motivo máx. {MAX_REASON_LEN} caracteres")
+
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        sale = db.execute("SELECT id, voided_at, total FROM sales WHERE id = ?", (sale_id,)).fetchone()
+        if sale is None:
+            db.execute("ROLLBACK")
+            return error("Venta no encontrada", 404)
+        if sale["voided_at"]:
+            db.execute("ROLLBACK")
+            return error("Esta venta ya está anulada", 409)
+        for it in db.execute("SELECT product_id, quantity FROM sale_items WHERE sale_id = ?", (sale_id,)).fetchall():
+            if it["product_id"] is not None:
+                db.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (it["quantity"], it["product_id"]))
+        db.execute(
+            "UPDATE sales SET voided_at = ?, void_reason = ?, voided_by = ? WHERE id = ?",
+            (utc_now_iso(), reason, current_user(), sale_id),
+        )
+        audit(db, "venta_anulada", f"#{sale_id} ${sale['total']:.2f} — {reason}")
+        db.execute("COMMIT")
+    except Exception:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    return jsonify({"ok": True})
 
 
 @app.route("/api/sales", methods=["GET"])
@@ -459,13 +662,16 @@ def report_summary():
     row = db.execute(
         "SELECT COUNT(*) AS count, COALESCE(SUM(subtotal),0) AS subtotal, "
         "COALESCE(SUM(ivu),0) AS ivu, COALESCE(SUM(total),0) AS total "
-        "FROM sales WHERE created_at >= ?",
+        "FROM sales WHERE created_at >= ? AND voided_at IS NULL",
         (start,),
     ).fetchone()
+    voided = db.execute(
+        "SELECT COUNT(*) AS c FROM sales WHERE created_at >= ? AND voided_at IS NOT NULL", (start,)
+    ).fetchone()["c"]
 
     by_method = db.execute(
         "SELECT payment_method, COUNT(*) AS count, ROUND(COALESCE(SUM(total),0), 2) AS total "
-        "FROM sales WHERE created_at >= ? GROUP BY payment_method ORDER BY total DESC",
+        "FROM sales WHERE created_at >= ? AND voided_at IS NULL GROUP BY payment_method ORDER BY total DESC",
         (start,),
     ).fetchall()
 
@@ -478,7 +684,7 @@ def report_summary():
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id
         LEFT JOIN products p ON p.id = si.product_id
-        WHERE s.created_at >= ?
+        WHERE s.created_at >= ? AND s.voided_at IS NULL
         GROUP BY COALESCE(CAST(si.product_id AS TEXT), si.product_name)
         ORDER BY revenue DESC
         LIMIT 5
@@ -490,6 +696,7 @@ def report_summary():
         {
             "period": period,
             "sales_count": row["count"],
+            "voided_count": voided,
             "subtotal": round(row["subtotal"], 2),
             "ivu": round(row["ivu"], 2),
             "total": round(row["total"], 2),
@@ -509,10 +716,114 @@ def report_low_stock():
     return jsonify([dict(r) for r in rows])
 
 
+def _csv_safe(value):
+    """Evita que Excel interprete un texto como fórmula (CSV injection)."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+@app.route("/api/reports/sales.csv", methods=["GET"])
+def export_sales_csv():
+    period = request.args.get("period", "month")
+    if period not in {"today", "week", "month", "all"}:
+        return error("Período inválido")
+    db = get_db()
+    query = "SELECT * FROM sales"
+    params = ()
+    if period != "all":
+        query += " WHERE created_at >= ?"
+        params = (_period_start(period),)
+    rows = db.execute(query + " ORDER BY id", params).fetchall()
+
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(
+        ["venta", "fecha_local", "usuario", "metodo_pago", "referencia_ath", "gravable", "exento",
+         "ivu_estatal", "ivu_municipal", "ivu_total", "subtotal", "total", "anulada", "anulada_por",
+         "motivo_anulacion"]
+    )
+    for r in rows:
+        w.writerow(
+            [_csv_safe(v) for v in (
+                r["id"], to_local(r["created_at"]).strftime("%Y-%m-%d %H:%M:%S"), r["user"] or "",
+                r["payment_method"], r["ath_reference"] or "",
+                r["taxable"] if r["taxable"] is not None else r["subtotal"],
+                r["exempt"] if r["exempt"] is not None else 0,
+                r["ivu_state"] if r["ivu_state"] is not None else "",
+                r["ivu_municipal"] if r["ivu_municipal"] is not None else "",
+                r["ivu"], r["subtotal"], r["total"], "si" if r["voided_at"] else "no",
+                r["voided_by"] or "", r["void_reason"] or "",
+            )]
+        )
+    audit(db, "exportar_csv", period)
+    filename = f"ventas-{period}-{datetime.now(LOCAL_TZ):%Y%m%d}.csv"
+    # BOM para que Excel abra bien los acentos.
+    return Response(
+        "\ufeff" + out.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.route("/api/audit", methods=["GET"])
+def list_audit():
+    try:
+        limit = max(1, min(int(request.args.get("limit", 50)), MAX_SALES_LIMIT))
+    except ValueError:
+        return error("limit debe ser un número entero")
+    rows = get_db().execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/backup", methods=["GET"])
+def download_backup():
+    """Copia consistente de la base de datos, para guardarla fuera del servidor."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    try:
+        dest = sqlite3.connect(tmp.name)
+        with dest:
+            get_db().backup(dest)
+        dest.close()
+        audit(get_db(), "backup_descargado")
+        data = io.BytesIO(Path(tmp.name).read_bytes())
+    finally:
+        os.unlink(tmp.name)
+    return send_file(
+        data,
+        mimetype="application/vnd.sqlite3",
+        as_attachment=True,
+        download_name=f"negocito-{datetime.now(LOCAL_TZ):%Y%m%d-%H%M}.db",
+    )
+
+
+@app.route("/recibo/<int:sale_id>")
+def receipt(sale_id):
+    db = get_db()
+    sale = db.execute("SELECT * FROM sales WHERE id = ?", (sale_id,)).fetchone()
+    if sale is None:
+        abort(404)
+    items = db.execute(
+        "SELECT product_name, quantity, unit_price, line_total FROM sale_items WHERE sale_id = ? ORDER BY id",
+        (sale_id,),
+    ).fetchall()
+    return render_template(
+        "receipt.html",
+        sale=sale,
+        items=items,
+        when=to_local(sale["created_at"]),
+        business_name=BUSINESS_NAME,
+        business_address=BUSINESS_ADDRESS,
+        merchant_id=MERCHANT_ID,
+        payment_label={"ath_movil": "ATH Móvil", "tarjeta": "Tarjeta", "efectivo": "Efectivo"},
+    )
+
+
 # Se ejecuta al importar el módulo (funciona tanto con `python app.py`
 # como al servirse vía gunicorn/WSGI, que no pasa por __main__).
 init_db()
-if not (POS_USER and POS_PASSWORD):
+if not USERS:
     log.warning("POS_USER/POS_PASSWORD no están definidos: la app no pide contraseña.")
 
 if __name__ == "__main__":

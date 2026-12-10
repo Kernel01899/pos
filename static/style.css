@@ -160,3 +160,14 @@ main { max-width: 1000px; margin: 0 auto; padding: 16px; }
   font-size: 0.9rem; z-index: 20; max-width: 90vw;
 }
 .error-banner[hidden] { display: none; }
+
+.muted { color: var(--muted); font-size: 0.85rem; }
+.qty { margin: 0 8px; }
+.current-user { font-size: 0.85rem; color: var(--muted); }
+.report-actions { display: flex; gap: 6px; }
+.btn-small { width: auto; padding: 6px 10px; font-size: 0.8rem; margin-top: 0; text-decoration: none; color: var(--text); }
+.table tr.voided td { color: var(--muted); text-decoration: line-through; }
+.table tr.voided td:last-child { text-decoration: none; }
+.audit-list li { flex-direction: column; gap: 2px; }
+.audit-list small { color: var(--muted); }
+.legal { text-align: center; font-size: 0.7rem; color: var(--muted); padding: 8px 16px 20px; }

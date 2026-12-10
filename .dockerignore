@@ -17,3 +17,4 @@ docker-compose.yml
 requirements-dev.txt
 .env
 pytest.ini
+.env.example

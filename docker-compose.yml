@@ -2,16 +2,33 @@ services:
   negocito-pos:
     build: .
     ports:
-      - "5055:5055"
+      # Detrás de Caddy/Nginx en el mismo servidor, usa POS_BIND=127.0.0.1
+      - "${POS_BIND:-0.0.0.0}:5055:5055"
+    volumes:
+      - negocito_data:/app/data
+    # Usuarios, datos del negocio, etc. Copia .env.example a .env y llénalo.
+    # La app no arranca sin contraseña.
+    env_file: .env
+    environment:
+      - DB_DIR=/app/data
+    restart: unless-stopped
+
+  # Copia de seguridad diaria de la base de datos en el mismo volumen
+  # (/app/data/backups). Sácalas del servidor de vez en cuando.
+  backup:
+    build: .
+    command: ["python", "backup.py", "--loop"]
     volumes:
       - negocito_data:/app/data
     environment:
       - DB_DIR=/app/data
-      - APP_TZ=America/Puerto_Rico
-      # Define ambas en un archivo .env para pedir usuario y contraseña:
-      - POS_USER=${POS_USER:-}
-      - POS_PASSWORD=${POS_PASSWORD:-}
+      - BACKUP_KEEP=${BACKUP_KEEP:-30}
+      - BACKUP_INTERVAL_HOURS=${BACKUP_INTERVAL_HOURS:-24}
+    healthcheck:
+      disable: true
     restart: unless-stopped
+    depends_on:
+      - negocito-pos
 
 volumes:
   negocito_data:
