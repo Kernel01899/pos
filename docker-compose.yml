@@ -7,6 +7,10 @@ services:
       - negocito_data:/app/data
     environment:
       - DB_DIR=/app/data
+      - APP_TZ=America/Puerto_Rico
+      # Define ambas en un archivo .env para pedir usuario y contraseña:
+      - POS_USER=${POS_USER:-}
+      - POS_PASSWORD=${POS_PASSWORD:-}
     restart: unless-stopped
 
 volumes:

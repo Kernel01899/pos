@@ -16,6 +16,8 @@
     </nav>
   </header>
 
+  <div id="error-banner" class="error-banner" role="alert" hidden></div>
+
   <main>
     <!-- ================= VENDER ================= -->
     <section id="tab-vender" class="tab-panel active">
@@ -30,7 +32,7 @@
           <div id="cart-items" class="cart-items"></div>
           <div class="cart-totals">
             <div class="row"><span>Subtotal</span><span id="cart-subtotal">$0.00</span></div>
-            <div class="row"><span>IVU (11.5%)</span><span id="cart-ivu">$0.00</span></div>
+            <div class="row"><span>IVU</span><span id="cart-ivu">$0.00</span></div>
             <div class="row total"><span>Total</span><span id="cart-total">$0.00</span></div>
           </div>
 
@@ -56,7 +58,8 @@
           <input type="text" id="p-category" placeholder="Categoría" value="General" />
           <input type="number" id="p-price" placeholder="Precio" step="0.01" min="0" required />
           <input type="number" id="p-stock" placeholder="Cantidad" min="0" required />
-          <input type="number" id="p-threshold" placeholder="Alerta stock bajo" min="0" value="5" />
+          <input type="number" id="p-threshold" placeholder="Alerta stock bajo" min="0" value="5" title="Alerta de stock bajo" />
+          <input type="number" id="p-ivu" placeholder="IVU %" step="0.1" min="0" max="100" value="11.5" title="IVU % (0 si está exento)" />
           <button type="submit" class="btn btn-primary">Guardar</button>
           <button type="button" id="product-cancel" class="btn btn-ghost" style="display:none">Cancelar</button>
         </form>
@@ -66,7 +69,7 @@
         <h2>Inventario actual</h2>
         <table class="table" id="inventory-table">
           <thead>
-            <tr><th>Producto</th><th>Categoría</th><th>Precio</th><th>Stock</th><th></th></tr>
+            <tr><th>Producto</th><th>Categoría</th><th>Precio</th><th>IVU</th><th>Stock</th><th></th></tr>
           </thead>
           <tbody></tbody>
         </table>

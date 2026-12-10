@@ -1,7 +1,9 @@
 __pycache__/
 *.pyc
 venv/
+.venv/
+.pytest_cache/
 negocito.db
-negocito.db-journal
-server.log
-gunicorn.log
+negocito.db-*
+*.log
+.env

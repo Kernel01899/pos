@@ -8,11 +8,15 @@ con él.
 
 ## Qué incluye este prototipo
 
-- **Vender**: catálogo táctil, carrito, cálculo automático de IVU (11.5%),
+- **Vender**: catálogo táctil, carrito, cálculo automático de IVU (11.5% por
+  defecto, configurable por producto; 0% para artículos exentos),
   checkout con 3 métodos de pago (ATH Móvil simulado, tarjeta, efectivo).
-- **Inventario**: agregar/editar/eliminar productos, alertas de stock bajo.
+- **Inventario**: agregar/editar/archivar productos, alertas de stock bajo.
+  Eliminar un producto lo archiva: deja de aparecer, pero su historial de
+  ventas se conserva.
 - **Reportes**: ventas por período (hoy / 7 días / 30 días), desglose por
-  método de pago, productos más vendidos, inventario bajo.
+  método de pago, productos más vendidos, inventario bajo. "Hoy" se calcula
+  en la hora de Puerto Rico (configurable con `APP_TZ`).
 
 ## Nota sobre "ATH Móvil"
 
@@ -28,18 +32,20 @@ API para generar el cobro (pATH) y confirmar el pago vía webhook.
 ### Opción A — directo con Python (para probar rápido)
 
 ```bash
-cd negocito-pos
+cd pos
 pip install -r requirements.txt
 python app.py
 ```
 
-Abre `http://localhost:5055` en el navegador. Ya trae 4 productos de
+Abre `http://localhost:5055` en el navegador. Por seguridad, en este modo
+solo escucha en tu máquina y sin debugger; usa `HOST=0.0.0.0` para abrirlo
+en la red local y `FLASK_DEBUG=1` para el modo debug. Ya trae 4 productos de
 ejemplo cargados para que puedas probar el flujo de inmediato.
 
 ### Opción B — Docker (recomendado para tu servidor)
 
 ```bash
-cd negocito-pos
+cd pos
 docker compose up -d --build
 ```
 
@@ -63,10 +69,46 @@ docker build -t negocito-pos .
 docker run -d -p 5055:5055 -v negocito_data:/app/data --name negocito-pos negocito-pos
 ```
 
+**Si ya tenías el contenedor corriendo** con una versión anterior: la imagen
+ahora corre con un usuario sin privilegios (uid 10001), así que una sola vez
+hay que darle el volumen existente:
+
+```bash
+docker compose run --rm -u root negocito-pos chown -R 10001:10001 /app/data
+```
+
+### Contraseña
+
+Si defines `POS_USER` y `POS_PASSWORD` (por ejemplo en un archivo `.env`
+junto a `docker-compose.yml`), toda la app pide usuario y contraseña. Sin
+ellas la app queda abierta y lo avisa en el log.
+
+```bash
+echo "POS_USER=caja" >> .env
+echo "POS_PASSWORD=una-clave-larga" >> .env
+docker compose up -d
+```
+
+### Variables de entorno
+
+| Variable | Default | Para qué |
+| --- | --- | --- |
+| `DB_DIR` | carpeta del código | Dónde vive `negocito.db` |
+| `APP_TZ` | `America/Puerto_Rico` | Zona horaria de los reportes |
+| `POS_USER` / `POS_PASSWORD` | vacías | Activan la contraseña |
+| `HOST`, `PORT`, `FLASK_DEBUG` | `127.0.0.1`, `5055`, apagado | Solo para `python app.py` |
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
 **Antes de exponerlo a internet real**: pon esto detrás de un reverse proxy
-con HTTPS (Nginx, Caddy o Traefik) y considera agregar autenticación básica,
-ya que ahora mismo cualquiera que llegue a la URL puede vender y editar
-inventario.
+con HTTPS (Nginx, Caddy o Traefik) y activa la contraseña
+(`POS_USER`/`POS_PASSWORD`): sin ella, cualquiera que llegue a la URL puede
+vender y editar inventario.
 
 ## Stack
 
